@@ -42,7 +42,7 @@ for complete element and parameter documentation.
 
 ```toml
 [dependencies]
-stet-graphics = "0.11"
+stet-graphics = "0.12"
 ```
 
 ### ICC colour management
