@@ -23,7 +23,9 @@ pub fn get_pd_f64_pair(ctx: &Context, key: &[u8]) -> Result<(f64, f64), PsError>
         .get(pd, &DictKey::Name(name_id))
         .ok_or(PsError::Undefined)?;
     match obj.value {
-        PsValue::Array { entity, start, len } if len >= 2 => {
+        PsValue::Array { entity, start, len } | PsValue::PackedArray { entity, start, len }
+            if len >= 2 =>
+        {
             let elems = ctx.arrays.get(entity, start, len);
             let x = elems[0].as_f64().ok_or(PsError::TypeCheck)?;
             let y = elems[1].as_f64().ok_or(PsError::TypeCheck)?;
@@ -216,24 +218,16 @@ pub fn op_setpagedevice(ctx: &mut Context) -> Result<(), PsError> {
     // its parameters, the page and the graphics state. Ghostscript has
     // called EndPage by then, so the check comes after deactivation. The
     // request goes back on the stack for the error.
-    let unmet = match check_request(ctx, req_entity, base) {
-        Ok(unmet) => unmet,
+    let verdict = match check_request(ctx, req_entity, base) {
+        Ok(verdict) => verdict,
         Err(e) => {
             ctx.o_stack.push(req_obj)?;
             return Err(e);
         }
     };
-
-    let base_pd = match base {
-        Some(base) => {
-            let new_pd = alloc_page_device(ctx);
-            copy_dict(ctx, base, new_pd);
-            merge_request_dict(ctx, req_entity, new_pd, &unmet);
-            new_pd
-        }
-        // A device with no resource: the request alone.
-        None => req_entity,
-    };
+    let base_pd = alloc_page_device(ctx);
+    copy_dict(ctx, verdict.base, base_pd);
+    merge_request_dict(ctx, req_entity, base_pd, &verdict);
 
     ctx.gstate.page_device = Some(base_pd);
     // A new device starts counting showpages and pages afresh; a parameter
@@ -287,15 +281,15 @@ pub fn op_setpagedevice(ctx: &mut Context) -> Result<(), PsError> {
     // e_stack is LIFO: last pushed runs first.
     // We want execution order: Install first, then BeginPage (with the showpage count on o_stack).
     // So push order is: BeginPage setup (bottom), Install (top).
-    let install_obj = get_pd_value(ctx, b"Install").filter(is_nonempty_proc);
-    let begin_obj = get_pd_value(ctx, b"BeginPage").filter(is_nonempty_proc);
+    let install_obj = get_pd_value(ctx, b"Install").filter(runs);
+    let begin_obj = get_pd_value(ctx, b"BeginPage").filter(runs);
 
     // e_stack is LIFO: last pushed runs first.
     // Desired execution order: Install, then push the count, then BeginPage,
     // then the PolicyReport for any unmet requests.
     // So push order (bottom→top): PolicyReport, its dict, BeginPage, count
     // literal, Install.
-    push_policy_report(ctx, &unmet)?;
+    push_policy_report(ctx, &verdict.unmet)?;
     if let Some(begin_obj) = begin_obj {
         ctx.e_stack.push(begin_obj)?;
         // A literal int on e_stack gets pushed to o_stack by the eval loop
@@ -499,10 +493,14 @@ fn erase_sent_page(ctx: &mut Context) {
     ctx.page_erase_fill = crate::paint_ops::erase_fill(ctx);
 }
 
-/// The page device's `EndPage` procedure, if it has one.
+/// The page device's `EndPage`, if it has one: whatever it holds, which
+/// runs as `exec` would run it. One that is not a procedure leaves itself
+/// on the stack as its result, which is not a boolean, so `showpage` fails
+/// with `typecheck`, as in Ghostscript, instead of the page going out as if
+/// the device had no `EndPage`.
 pub(crate) fn end_page_proc(ctx: &Context) -> Option<PsObject> {
     ctx.gstate.page_device?;
-    get_pd_value(ctx, b"EndPage").filter(is_nonempty_proc)
+    get_pd_value(ctx, b"EndPage")
 }
 
 /// Run `end_page` from the execution stack with the showpage count and
@@ -536,15 +534,19 @@ pub(crate) fn push_end_page(
 /// left on the operand stack: everything above `depth`, the operand stack's
 /// depth before EndPage's two operands were pushed.
 ///
-/// The result is the top of the stack, `true` unless it is `false`. The rest
-/// of what EndPage left goes, as in Ghostscript, for every caller (`showpage`,
-/// `copypage`, `setpagedevice`, `restore`, the end of a job). For `restore`
-/// that is required as well as compatible: the restore may reclaim an object
-/// EndPage made, so leaving it on the stack would leave a dangling reference.
+/// The result is the top of the stack, which must be a boolean
+/// (`typecheck`), as PLRM 6.2.6 has it and Ghostscript checks; the stack is
+/// left as EndPage left it for the error. The rest of what EndPage left
+/// goes, as in Ghostscript, for every caller (`showpage`, `copypage`,
+/// `setpagedevice`, `restore`, the end of a job). For `restore` that is
+/// required as well as compatible: the restore may reclaim an object EndPage
+/// made, so leaving it on the stack would leave a dangling reference.
 fn end_page_result(ctx: &mut Context, depth: usize) -> Result<bool, PsError> {
-    let result = ctx.o_stack.pop().map_err(|_| PsError::StackUnderflow)?;
+    let PsValue::Bool(transmit) = ctx.o_stack.peek(0)?.value else {
+        return Err(PsError::TypeCheck);
+    };
     ctx.o_stack.truncate(depth);
-    Ok(!matches!(result.value, PsValue::Bool(false)))
+    Ok(transmit)
 }
 
 // ---------- showpage continuation ----------
@@ -579,7 +581,6 @@ fn finish_page(ctx: &mut Context, copypage: bool) -> Result<(), PsError> {
         _ => return Err(PsError::TypeCheck),
     };
     ctx.o_stack.pop()?;
-    // A result that is not a boolean counts as `true`.
     let transmit = end_page_result(ctx, depth)?;
     ctx.showpage_count += 1;
 
@@ -596,9 +597,7 @@ fn finish_page(ctx: &mut Context, copypage: bool) -> Result<(), PsError> {
     // like dvi_ps rely on gsave/grestore around showpage to preserve
     // coordinate system setup across page boundaries.
 
-    if let Some(begin_obj) = get_pd_value(ctx, b"BeginPage")
-        && is_nonempty_proc(&begin_obj)
-    {
+    if let Some(begin_obj) = get_pd_value(ctx, b"BeginPage").filter(runs) {
         ctx.o_stack.push(PsObject::int(ctx.showpage_count))?;
         ctx.e_stack.push(begin_obj)?;
     }
@@ -763,7 +762,7 @@ pub(crate) fn finish_reinstate(ctx: &mut Context, how: Reactivation) -> Result<(
     if how == Reactivation::FromPage {
         ctx.display_list.clear();
         erase_sent_page(ctx);
-        if let Some(begin_obj) = get_pd_value(ctx, b"BeginPage").filter(is_nonempty_proc) {
+        if let Some(begin_obj) = get_pd_value(ctx, b"BeginPage").filter(runs) {
             ctx.e_stack.push(begin_obj)?;
             // A literal int on e_stack gets pushed to o_stack by the eval loop
             ctx.e_stack.push(PsObject::int(ctx.showpage_count))?;
@@ -898,16 +897,22 @@ const ALWAYS_KNOWN_PARAMS: [&[u8]; 13] = [
     b"OutputDevice",
 ];
 
-/// The parameters a device reports but cannot change: what it renders in
-/// and what it is. A request for one is ignored silently, as Ghostscript's
-/// png16m ignores one, even under a policy of 0: the device has the
-/// parameter, so the request is not for an unknown feature, and reporting
-/// the requested value would misdescribe the device. A job that asks for
-/// `/ProcessColorModel /DeviceGray` would read back that it is on a gray
-/// device (`statusdict /processcolors`) and paint its images in gray.
-const READ_ONLY_PARAMS: [&[u8]; 12] = [
-    b"BitsPerPixel",
-    b"Colors",
+/// The parameters a request for which is ignored silently, under any
+/// policy, as Ghostscript's raster devices ignore one: `BitsPerPixel` and
+/// `Colors` follow from the colour model, and `PageCount` counts the pages
+/// the device has produced.
+const IGNORED_PARAMS: [&[u8]; 3] = [b"BitsPerPixel", b"Colors", b"PageCount"];
+
+/// The parameters that describe the device, and that a request cannot
+/// change: what it renders in and what it is. A request for the value the
+/// device has is met; any other is a request the device cannot satisfy,
+/// which goes to its policy, as in Ghostscript, where png16m reports
+/// `/ProcessColorModel /DeviceGray` to `PolicyReport` under policy 1 and
+/// refuses it under policy 0. Taking the requested value would misdescribe
+/// the device: a job that asks for `/ProcessColorModel /DeviceGray` would
+/// read back that it is on a gray device (`statusdict /processcolors`) and
+/// paint its images in gray.
+const FIXED_PARAMS: [&[u8]; 9] = [
     b"ColorModel",
     b"ProcessColorModel",
     b"Separations",
@@ -915,19 +920,9 @@ const READ_ONLY_PARAMS: [&[u8]; 12] = [
     b"GreenValues",
     b"BlueValues",
     b"OutputDeviceName",
-    b"PageCount",
     b"MediaSize",
     b".IsPageDevice",
 ];
-
-/// Whether `key` names one of `params`.
-fn is_one_of(ctx: &Context, key: &DictKey, params: &[&[u8]]) -> bool {
-    params.iter().any(|p| {
-        ctx.names
-            .find(p)
-            .is_some_and(|id| *key == DictKey::Name(id))
-    })
-}
 
 /// The dictionary `dict` holds under `key`: `Ok(None)` if it has none, and
 /// `typecheck` if it holds something else.
@@ -942,6 +937,11 @@ fn dict_entry(ctx: &Context, dict: EntityId, key: &[u8]) -> Result<Option<Entity
             _ => Err(PsError::TypeCheck),
         },
     }
+}
+
+/// The value `dict` holds under the name `key`, if any.
+fn dict_entry_named(ctx: &Context, dict: EntityId, key: &[u8]) -> Option<PsObject> {
+    ctx.dicts.get(dict, &DictKey::Name(ctx.names.find(key)?))
 }
 
 /// The `Policies` in force for a request: its own, merged over those of the
@@ -974,26 +974,183 @@ impl Policies {
     }
 }
 
+/// What [`check_request`] decided about a request it accepts.
+struct Verdict {
+    /// The dictionary the request merges into.
+    base: EntityId,
+    /// The requests the device cannot satisfy and ignores, each with its
+    /// policy, for the `PolicyReport`.
+    unmet: Vec<(DictKey, PsObject)>,
+    /// The requests ignored silently: the page device keeps its value.
+    kept: Vec<DictKey>,
+}
+
+/// What [`check_request`] makes of one request.
+enum Judgement {
+    /// The page device takes the requested value.
+    Take,
+    /// The device cannot satisfy the request: its policy decides.
+    Unmet,
+    /// The page device keeps its own value, and nothing is reported.
+    Keep,
+}
+
+/// The name a request key spells, if it is a name.
+fn key_name<'a>(ctx: &'a Context, key: &DictKey) -> Option<&'a [u8]> {
+    match key {
+        DictKey::Name(id) => Some(ctx.names.get_bytes(*id)),
+        _ => None,
+    }
+}
+
+/// The elements of `obj`, if it is an array, packed or not.
+fn array_elements<'a>(ctx: &'a Context, obj: &PsObject) -> Option<&'a [PsObject]> {
+    match obj.value {
+        PsValue::Array { entity, start, len } | PsValue::PackedArray { entity, start, len } => {
+            Some(ctx.arrays.get(entity, start, len))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `obj` is an array of `n` numbers, each one `ok`.
+fn is_numbers(ctx: &Context, obj: &PsObject, n: usize, ok: impl Fn(f64) -> bool) -> bool {
+    array_elements(ctx, obj)
+        .is_some_and(|elems| elems.len() == n && elems.iter().all(|e| e.as_f64().is_some_and(&ok)))
+}
+
+/// The errors a request raises whatever the policies, as Ghostscript raises
+/// them: a value of the wrong type is `typecheck`, one out of range is
+/// `rangecheck`.
+fn check_value(ctx: &Context, name: &[u8], value: &PsObject) -> Result<(), PsError> {
+    match name {
+        // Not an array: `typecheck`. One of another length is ignored, as
+        // in Ghostscript (`Keep` in `judge`).
+        b"PageSize" if array_elements(ctx, value).is_none() => Err(PsError::TypeCheck),
+        b"Orientation" => match value.value {
+            PsValue::Null | PsValue::Int(0..=3) => Ok(()),
+            PsValue::Int(_) => Err(PsError::RangeCheck),
+            _ => Err(PsError::TypeCheck),
+        },
+        // Two numbers, the offset in device x and y; Ghostscript reads the
+        // first two of a longer array.
+        b"PageOffset" => {
+            let elems = array_elements(ctx, value).ok_or(PsError::TypeCheck)?;
+            if elems.len() < 2 {
+                Err(PsError::RangeCheck)
+            } else if elems[..2].iter().all(|e| e.as_f64().is_some()) {
+                Ok(())
+            } else {
+                Err(PsError::TypeCheck)
+            }
+        }
+        b"MediaPosition" => match value.value {
+            PsValue::Null | PsValue::Int(0..) => Ok(()),
+            PsValue::Int(_) | PsValue::Real(_) => Err(PsError::RangeCheck),
+            _ => Err(PsError::TypeCheck),
+        },
+        // An integer out of range is a request the device cannot satisfy
+        // (`judge`); Ghostscript raises `undefined` for any other type.
+        b"LeadingEdge" => match value.value {
+            PsValue::Null | PsValue::Int(_) => Ok(()),
+            _ => Err(PsError::TypeCheck),
+        },
+        b"Install" => match value.value {
+            PsValue::Array { .. } | PsValue::PackedArray { .. } | PsValue::Name(_)
+                if value.flags.is_executable() =>
+            {
+                Ok(())
+            }
+            PsValue::Operator(_) => Ok(()),
+            _ => Err(PsError::TypeCheck),
+        },
+        _ => Ok(()),
+    }
+}
+
+/// Judge the request for `key`, of `value`, against `base`, the dictionary
+/// it merges into. A request for a parameter `base` does not have, other
+/// than those every device takes, is unmet; so is a value the device cannot
+/// take for one it has, as Ghostscript's png16m judges them.
+fn judge(ctx: &Context, base: EntityId, key: &DictKey, value: &PsObject) -> Judgement {
+    let current = ctx.dicts.get(base, key);
+    let Some(name) = key_name(ctx, key) else {
+        return if current.is_some() {
+            Judgement::Take
+        } else {
+            Judgement::Unmet
+        };
+    };
+    if MERGED_PARAMS.contains(&name) {
+        return Judgement::Take;
+    }
+    if current.is_none() && !ALWAYS_KNOWN_PARAMS.contains(&name) {
+        return Judgement::Unmet;
+    }
+    if IGNORED_PARAMS.contains(&name) {
+        return Judgement::Keep;
+    }
+    if FIXED_PARAMS.contains(&name) {
+        let same = current.is_some_and(|c| crate::relational_ops::objects_equal(ctx, &c, value));
+        return if same {
+            Judgement::Take
+        } else {
+            Judgement::Unmet
+        };
+    }
+    let ok = match name {
+        // A size that is not a pair is ignored, as in Ghostscript.
+        b"PageSize" => {
+            return if array_elements(ctx, value).is_some_and(|e| e.len() == 2) {
+                Judgement::Take
+            } else {
+                Judgement::Keep
+            };
+        }
+        b"NumCopies" => matches!(value.value, PsValue::Null | PsValue::Int(0..)),
+        b"Margins" => is_numbers(ctx, value, 2, |_| true),
+        b"HWResolution" => is_numbers(ctx, value, 2, |v| v > 0.0 && v.is_finite()),
+        b"UseCIEColor" => matches!(value.value, PsValue::Bool(_)),
+        b"LeadingEdge" => matches!(value.value, PsValue::Null | PsValue::Int(0..=3)),
+        b"SeparationColorNames" => array_elements(ctx, value).is_some_and(|elems| {
+            elems
+                .iter()
+                .all(|e| matches!(e.value, PsValue::Name(_) | PsValue::String { .. }))
+        }),
+        _ => true,
+    };
+    if ok {
+        Judgement::Take
+    } else {
+        Judgement::Unmet
+    }
+}
+
 /// Check a `setpagedevice` request against `base`, the dictionary it merges
-/// into, before anything changes. Returns the requests the device cannot
-/// satisfy and ignores, each with its policy, for the `PolicyReport`.
+/// into, before anything changes. `base` is `None` when there is no device
+/// resource to start from: for a request that names an `OutputDevice`, that
+/// is `undefined`, as in Ghostscript; one that names none, where there are no
+/// resources at all, as for a bare [`Context`], is taken as it is.
 ///
 /// Each merged parameter must be a dictionary (`typecheck`). Of the policies
 /// in force after the merge, `PolicyNotFound` must be an integer
 /// (`typecheck`) from 0 to 7 (`rangecheck`), and `PageSize` an integer
 /// (`typecheck`): Ghostscript checks both on every `setpagedevice`, and
-/// accepts any integer for `PageSize`.
+/// accepts any integer for `PageSize`. Then each value of the wrong type or
+/// out of range raises its error ([`check_value`]).
 ///
-/// A request for a parameter the device does not have (PLRM 6.2.7: "even if
-/// the requested value is false") goes to its policy. 1 ignores it, and the
-/// page device has no entry for it afterwards; anything else is a
-/// `configurationerror`, with the key and value in `$error /errorinfo`, as
-/// in Ghostscript, which has no operator to interact with.
+/// A request the device cannot satisfy ([`judge`]) goes to its policy, its
+/// own entry in `Policies`, else `PolicyNotFound`: for a parameter the device
+/// does not have, "even if the requested value is false" (PLRM 6.2.7), and
+/// for a value it cannot take. 1 ignores it, and the page device keeps its
+/// value, or has no entry; anything else is a `configurationerror`, with the
+/// key and value in `$error /errorinfo`, as in Ghostscript, which has no
+/// operator to interact with.
 fn check_request(
     ctx: &mut Context,
     req: EntityId,
     base: Option<EntityId>,
-) -> Result<Vec<(DictKey, PsObject)>, PsError> {
+) -> Result<Verdict, PsError> {
     for key in MERGED_PARAMS {
         dict_entry(ctx, req, key)?;
     }
@@ -1015,11 +1172,6 @@ fn check_request(
     {
         return Err(PsError::TypeCheck);
     }
-
-    // A device with no resource takes the request as it is.
-    let Some(base) = base else {
-        return Ok(Vec::new());
-    };
     let entries: Vec<(DictKey, PsObject)> = ctx
         .dicts
         .entry(req)
@@ -1027,22 +1179,41 @@ fn check_request(
         .iter()
         .map(|(k, v)| (k.clone(), *v))
         .collect();
-    let mut unmet = Vec::new();
-    for (key, value) in entries {
-        if ctx.dicts.get(base, &key).is_some()
-            || is_one_of(ctx, &key, &ALWAYS_KNOWN_PARAMS)
-            || is_one_of(ctx, &key, &MERGED_PARAMS)
-        {
-            continue;
+    for (key, value) in &entries {
+        if let Some(name) = key_name(ctx, key) {
+            check_value(ctx, name, value)?;
         }
-        let policy = policies.for_unmet(ctx, &key);
-        if !matches!(policy.value, PsValue::Int(1)) {
-            set_errorinfo(ctx, &key, value);
-            return Err(PsError::ConfigurationError);
-        }
-        unmet.push((key, policy));
     }
-    Ok(unmet)
+    let Some(base) = base else {
+        if dict_entry_named(ctx, req, b"OutputDevice").is_some() {
+            return Err(PsError::Undefined);
+        }
+        return Ok(Verdict {
+            base: req,
+            unmet: Vec::new(),
+            kept: Vec::new(),
+        });
+    };
+    let mut verdict = Verdict {
+        base,
+        unmet: Vec::new(),
+        kept: Vec::new(),
+    };
+    for (key, value) in entries {
+        match judge(ctx, base, &key, &value) {
+            Judgement::Take => {}
+            Judgement::Keep => verdict.kept.push(key),
+            Judgement::Unmet => {
+                let policy = policies.for_unmet(ctx, &key);
+                if !matches!(policy.value, PsValue::Int(1)) {
+                    set_errorinfo(ctx, &key, value);
+                    return Err(PsError::ConfigurationError);
+                }
+                verdict.unmet.push((key, policy));
+            }
+        }
+    }
+    Ok(verdict)
 }
 
 /// Put `[key value]` in `$error /errorinfo`, for a `configurationerror`
@@ -1105,18 +1276,12 @@ fn merged_param(ctx: &mut Context, pd: EntityId, requested: EntityId, key: &[u8]
 }
 
 /// Merge the request's entries into `pd`, a copy of the dictionary it
-/// merges into, leaving out the `unmet` requests [`check_request`] ignored.
+/// merges into, leaving out those [`check_request`] ignored, reported or not.
 ///
-/// The [`MERGED_PARAMS`] merge into `pd`'s own. The [`READ_ONLY_PARAMS`]
-/// `pd` has keep its values. So does `HWResolution` unless
-/// `allow_ps_resolution` is set (WASM mode): the resolution is the caller's,
-/// not the program's.
-fn merge_request_dict(
-    ctx: &mut Context,
-    req: EntityId,
-    pd: EntityId,
-    unmet: &[(DictKey, PsObject)],
-) {
+/// The [`MERGED_PARAMS`] merge into `pd`'s own. `HWResolution` keeps its
+/// value too unless `allow_ps_resolution` is set (WASM mode): the
+/// resolution is the caller's, not the program's.
+fn merge_request_dict(ctx: &mut Context, req: EntityId, pd: EntityId, verdict: &Verdict) {
     let hw_res_name = if !ctx.allow_ps_resolution {
         ctx.names.find(b"HWResolution")
     } else {
@@ -1134,15 +1299,12 @@ fn merge_request_dict(
         .map(|(k, v)| (k.clone(), *v))
         .collect();
     for (key, mut value) in entries {
-        if unmet.iter().any(|(k, _)| *k == key) {
+        if verdict.unmet.iter().any(|(k, _)| *k == key) || verdict.kept.contains(&key) {
             continue;
         }
         if let DictKey::Name(id) = &key
             && hw_res_name == Some(*id)
         {
-            continue;
-        }
-        if is_one_of(ctx, &key, &READ_ONLY_PARAMS) && ctx.dicts.get(pd, &key).is_some() {
             continue;
         }
         if let DictKey::Name(id) = &key
@@ -1156,14 +1318,16 @@ fn merge_request_dict(
     }
 }
 
-/// Check if an object is a non-empty executable array (procedure).
-fn is_nonempty_proc(obj: &PsObject) -> bool {
-    match obj.value {
-        PsValue::Array { len, .. } | PsValue::ExecArray { len, .. } => {
-            len > 0 && obj.flags.is_executable()
-        }
-        _ => false,
-    }
+/// Whether `setpagedevice` and `showpage` run an `Install` or `BeginPage`
+/// of `obj`: anything executable, a procedure (packed or not), an operator
+/// or a name, as in Ghostscript, which ignores a literal `BeginPage`. An
+/// empty procedure, which would do nothing, is not run.
+fn runs(obj: &PsObject) -> bool {
+    obj.flags.is_executable()
+        && !matches!(
+            obj.value,
+            PsValue::Array { len: 0, .. } | PsValue::PackedArray { len: 0, .. }
+        )
 }
 
 /// Resolve where the page about to be written should go, and count it.

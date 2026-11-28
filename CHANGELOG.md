@@ -182,14 +182,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **A request that fails leaves the page device, the page and the
     graphics state as they were.** Its `EndPage` still runs, with reason
     2, as in Ghostscript.
-- **`setpagedevice` applies the `Policies` to parameters the device does
-  not have.** It stored every request, so `<< /Duplex true >>` read back
-  as a duplex device, and a `PolicyNotFound` of 0 had no effect. As in
-  PLRM 6.2.7 and Ghostscript:
-  - **The default policy, 1, ignores such a request**, and the page
-    device has no entry for it afterwards. The `PolicyReport` procedure
-    is called, after `BeginPage`, with a dictionary of the keys it
-    ignored and their policies.
+- **`setpagedevice` applies the `Policies` to requests the device cannot
+  satisfy.** It stored every request, so `<< /Duplex true >>` read back
+  as a duplex device, `<< /NumCopies -1 >>` was taken as it was, and a
+  `PolicyNotFound` of 0 had no effect. As in PLRM 6.2.7 and Ghostscript,
+  such a request is one for a parameter the device does not have, or for
+  a value it cannot take: a `NumCopies` that is not a count, `Margins` or
+  `HWResolution` that are not two numbers, a `UseCIEColor` that is not a
+  boolean, or a colour model other than the one the device renders in
+  (`ProcessColorModel`, `ColorModel`, `Separations`, the
+  `Red`/`Green`/`BlueValues`).
+  - **The default policy, 1, ignores such a request**: the page device
+    keeps its value, or has no entry for a parameter it does not have.
+    The `PolicyReport` procedure is called, after `BeginPage`, with a
+    dictionary of the keys it ignored and their policies.
   - **Any other policy is a `configurationerror`**, which leaves the
     page device as it was. `$error /errorinfo` holds the key and value,
     and `handleerror` prints them (`ErrorInfo: Duplex true`) and clears
@@ -199,11 +205,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `SeparationColorNames` and `ImagingBBox`, which every device now
     has, as in Ghostscript. Neither is applied: there is one medium, of
     any size, and the whole page is imaged.
-  - **A request for what the device renders in is ignored silently**,
-    even under policy 0, as in Ghostscript: `BitsPerPixel`, `Colors`,
-    `ColorModel`, `ProcessColorModel`, `Separations`, the
-    `Red`/`Green`/`BlueValues`, `PageCount`, `MediaSize` and
-    `OutputDeviceName` keep the device's values.
+  - **`BitsPerPixel`, `Colors` and `PageCount` keep the device's values
+    silently**, under any policy, as in Ghostscript.
+- **`setpagedevice` raises the errors Ghostscript raises for a malformed
+  value**, and leaves the page device as it was. It stored the value.
+  - **`typecheck`** for a value of the wrong type: an `Orientation`,
+    `MediaPosition` or `LeadingEdge` that is not an integer or null, a
+    `PageOffset` that is not an array of numbers, a `PageSize` that is not
+    an array, or an `Install` that is not executable.
+  - **`rangecheck`** for one out of range: an `Orientation` other than 0
+    to 3, a negative or non-integer `MediaPosition`, or a `PageOffset`
+    shorter than two.
+  - **`undefined`** for an `OutputDevice` there is no device for. The
+    page device used to become the request alone, so a later
+    `currentpagedevice /PageSize get` failed.
+  - **A `PageSize` that is not a pair is ignored**, the size kept, as in
+    Ghostscript.
+- **`EndPage` must return a boolean.** `showpage`, `copypage`, and
+  `setpagedevice` and `restore` when they deactivate the device, raise
+  `typecheck` otherwise, as in Ghostscript, and the page does not go
+  out. A result that was not a boolean counted as `true`, and an
+  `EndPage` that was not a procedure, or was an empty one, was skipped
+  as if the device had none, so the page went out anyway.
+- **`Install` and `BeginPage` run when they are an operator or a name**,
+  as in Ghostscript, as well as a procedure. Only a procedure ran.
 
 ## [0.11.0] — 2026-11-18
 

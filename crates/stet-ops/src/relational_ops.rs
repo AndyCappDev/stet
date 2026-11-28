@@ -10,7 +10,7 @@ use stet_core::error::PsError;
 use stet_core::object::{PsObject, PsValue};
 
 /// Compare two objects for equality (cross-type numeric comparison).
-fn objects_equal(ctx: &Context, a: &PsObject, b: &PsObject) -> bool {
+pub(crate) fn objects_equal(ctx: &Context, a: &PsObject, b: &PsObject) -> bool {
     match (&a.value, &b.value) {
         // Numeric cross-type comparison
         (PsValue::Int(av), PsValue::Int(bv)) => av == bv,

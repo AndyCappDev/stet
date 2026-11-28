@@ -58,10 +58,11 @@ fn a_key_naming_a_folder_leaves_key_and_category() {
 
 #[test]
 fn an_unknown_output_device_leaves_the_stack_alone() {
-    // setpagedevice looks the device up with findresource and falls back to the request alone;
-    // the failed lookup's operands do not reach the program.
+    // setpagedevice looks the device up with findresource and raises `undefined`, as
+    // Ghostscript does. The failed lookup's operands do not reach the program: only the
+    // request is left, as any operator that fails leaves its operands.
     assert_eq!(
-        leaves("<< /OutputDevice /nosuchdev >> setpagedevice", 0),
+        leaves("<< /OutputDevice /nosuchdev >> setpagedevice", 1),
         [0, 0, 255]
     );
 }
