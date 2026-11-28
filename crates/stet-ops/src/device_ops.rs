@@ -116,7 +116,8 @@ pub fn get_pd_value(ctx: &Context, key: &[u8]) -> Option<PsObject> {
 ///
 /// Non-finite and non-positive values fall back to US Letter rather than
 /// propagating: a NaN width would otherwise reach the renderer as a zero or
-/// garbage pixel count.
+/// garbage pixel count. `setpagedevice` refuses such a size; this guards
+/// any other way one reaches the page device, such as a device resource.
 fn clamp_page_size(ctx: &Context, width: f64, height: f64) -> (f64, f64) {
     // A limit that is not greater than zero (NaN included) would empty or
     // unclamp every page: the field is public, so fall back to the default.
@@ -1019,6 +1020,12 @@ fn is_numbers(ctx: &Context, obj: &PsObject, n: usize, ok: impl Fn(f64) -> bool)
         .is_some_and(|elems| elems.len() == n && elems.iter().all(|e| e.as_f64().is_some_and(&ok)))
 }
 
+/// Whether `obj` is a page size a device can take: two positive, finite
+/// numbers.
+fn is_page_size(ctx: &Context, obj: &PsObject) -> bool {
+    is_numbers(ctx, obj, 2, |v| v > 0.0 && v.is_finite())
+}
+
 /// The errors a request raises whatever the policies, as Ghostscript raises
 /// them: a value of the wrong type is `typecheck`, one out of range is
 /// `rangecheck`.
@@ -1099,12 +1106,18 @@ fn judge(ctx: &Context, base: EntityId, key: &DictKey, value: &PsObject) -> Judg
         };
     }
     let ok = match name {
-        // A size that is not a pair is ignored, as in Ghostscript.
+        // A size that is not a pair is ignored, as in Ghostscript. One that
+        // is not two positive numbers is unmet. One over the limit is taken
+        // and clamped when the page is set up ([`clamp_page_size`]), as if
+        // the device had the nearest medium; Ghostscript's png16m, with
+        // media up to 524287 points, refuses it under policy 0.
         b"PageSize" => {
-            return if array_elements(ctx, value).is_some_and(|e| e.len() == 2) {
+            return if !array_elements(ctx, value).is_some_and(|e| e.len() == 2) {
+                Judgement::Keep
+            } else if is_page_size(ctx, value) {
                 Judgement::Take
             } else {
-                Judgement::Keep
+                Judgement::Unmet
             };
         }
         b"NumCopies" => matches!(value.value, PsValue::Null | PsValue::Int(0..)),
@@ -1143,9 +1156,10 @@ fn judge(ctx: &Context, base: EntityId, key: &DictKey, value: &PsObject) -> Judg
 /// own entry in `Policies`, else `PolicyNotFound`: for a parameter the device
 /// does not have, "even if the requested value is false" (PLRM 6.2.7), and
 /// for a value it cannot take. 1 ignores it, and the page device keeps its
-/// value, or has no entry; anything else is a `configurationerror`, with the
-/// key and value in `$error /errorinfo`, as in Ghostscript, which has no
-/// operator to interact with.
+/// value, or has no entry; 7, for `PageSize` only, imposes it, and the size
+/// is a `rangecheck`, or a `typecheck` if it is not numbers; anything else is
+/// a `configurationerror`, with the key and value in `$error /errorinfo`, as
+/// in Ghostscript, which has no operator to interact with.
 fn check_request(
     ctx: &mut Context,
     req: EntityId,
@@ -1205,11 +1219,22 @@ fn check_request(
             Judgement::Keep => verdict.kept.push(key),
             Judgement::Unmet => {
                 let policy = policies.for_unmet(ctx, &key);
-                if !matches!(policy.value, PsValue::Int(1)) {
-                    set_errorinfo(ctx, &key, value);
-                    return Err(PsError::ConfigurationError);
+                match policy.value {
+                    PsValue::Int(1) => verdict.unmet.push((key, policy)),
+                    // Imposed, as Ghostscript does: the size reaches the
+                    // device, which refuses it.
+                    PsValue::Int(7) if key_name(ctx, &key) == Some(b"PageSize") => {
+                        return Err(if is_numbers(ctx, &value, 2, |_| true) {
+                            PsError::RangeCheck
+                        } else {
+                            PsError::TypeCheck
+                        });
+                    }
+                    _ => {
+                        set_errorinfo(ctx, &key, value);
+                        return Err(PsError::ConfigurationError);
+                    }
                 }
-                verdict.unmet.push((key, policy));
             }
         }
     }

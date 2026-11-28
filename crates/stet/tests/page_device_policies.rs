@@ -269,6 +269,49 @@ fn a_page_size_that_is_not_a_pair_is_ignored() {
 /// `rangecheck`, and an `OutputDevice` there is no device for is
 /// `undefined`, under any policy, as in Ghostscript. The page device keeps
 /// everything it had.
+/// A page size that is not two positive numbers goes to the `PageSize`
+/// policy, as in Ghostscript: 1 keeps the size and reports it, 7 imposes it,
+/// which is a `rangecheck` (`typecheck` if it is not numbers), and any other
+/// policy, the default 0 included, is a `configurationerror`. A small
+/// positive size is taken, and so is one over the limit, which the page is
+/// clamped to.
+#[test]
+fn a_page_size_that_is_not_positive_goes_to_its_policy() {
+    for (policy, wants) in [
+        ("0", "/configurationerror"),
+        ("2", "/configurationerror"),
+        ("3", "/configurationerror"),
+        ("6", "/configurationerror"),
+        ("7", "/rangecheck"),
+    ] {
+        passes(&format!(
+            "<< /PageSize [300 400] /Policies << /PolicyNotFound 0 /PageSize {policy}\n\
+                /PolicyReport {{ 0 0 div }} >> >> setpagedevice\n\
+             [ [0 0] [-100 100] [100 -100] [0.0 792] [(a) (b)] [null 5] ] {{\n\
+               dup 0 get type /stringtype eq 1 index 0 get null eq or\n\
+               {wants} /rangecheck eq and {{ /typecheck }} {{ {wants} }} ifelse exch\n\
+               {{ << exch /PageSize exch >> setpagedevice }} stopped not {{ 0 0 div }} if pop\n\
+               $error /errorname get ne {{ 0 0 div }} if\n\
+               {wants} /configurationerror eq\n\
+               {{ $error /errorinfo get 0 get /PageSize ne {{ 0 0 div }} if }} if\n\
+               currentpagedevice /PageSize get 0 get 300 ne {{ 0 0 div }} if }} forall\n\
+             [ [0.5 0.5] [1000000 1000000] [300 400] ] {{\n\
+               dup << exch /PageSize exch >> setpagedevice\n\
+               0 get currentpagedevice /PageSize get 0 get ne {{ 0 0 div }} if }} forall",
+        ));
+    }
+    passes(
+        "/reports 0 def\n\
+         << /PageSize [300 400] /Policies << /PageSize 1 /PolicyReport {\n\
+            dup length 1 ne { 0 0 div } if /PageSize get 1 ne { 0 0 div } if\n\
+            /reports reports 1 add def } >> >> setpagedevice\n\
+         [ [0 0] [-100 100] [(a) (b)] [null 5] ] {\n\
+           << exch /PageSize exch >> setpagedevice\n\
+           currentpagedevice /PageSize get 0 get 300 ne { 0 0 div } if } forall\n\
+         reports 4 ne { 0 0 div } if",
+    );
+}
+
 #[test]
 fn a_malformed_value_is_an_error() {
     for (request, error) in [

@@ -221,6 +221,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `currentpagedevice /PageSize get` failed.
   - **A `PageSize` that is not a pair is ignored**, the size kept, as in
     Ghostscript.
+- **A `PageSize` that is not two positive numbers goes to the `PageSize`
+  policy**, as in Ghostscript. It was taken, with a warning, and a side
+  that was not positive came out the length of US Letter's. Under the default policy, 0, such a request is a
+  `configurationerror`; 1 keeps the previous size and reports it; 7
+  imposes it, which is a `rangecheck`, or a `typecheck` for a size that
+  is not numbers. A size over the limit is still taken, and the page
+  clamped to the limit with a warning, where Ghostscript refuses it.
 - **`EndPage` must return a boolean.** `showpage`, `copypage`, and
   `setpagedevice` and `restore` when they deactivate the device, raise
   `typecheck` otherwise, as in Ghostscript, and the page does not go
