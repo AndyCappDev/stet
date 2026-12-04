@@ -2250,6 +2250,10 @@ struct RenderContext<'a> {
     /// result and the new CMYK math would over-darken anti-aliased gray
     /// strokes.
     parent_group_isolated: bool,
+    /// The colour space the painting composites in is DeviceCMYK: the page
+    /// group's, or that of the innermost group that names one (PDF 2.0
+    /// §11.3.4, §11.4.7). Read by [`cmyk_composite_pixels`].
+    blending_cmyk: bool,
     /// True when rendering an alpha-extraction pass for a non-isolated group
     /// with non-Normal blend mode.  Nested groups must render as isolated
     /// (no backdrop preload, no two-pass) so the alpha channel reflects
@@ -5215,6 +5219,12 @@ fn render_element(
                 let Some(skia_path) = build_skia_path(path) else {
                     return;
                 };
+                // Worked out against the backdrop, so before the fill paints.
+                let cmyk_composite = if transfer.is_none() {
+                    cmyk_composite_pixels(pixmap, band_state, path, params, ctx)
+                } else {
+                    None
+                };
                 let mut temp_mask = None;
                 let Some(mask_ref) = resolve_clip_mask(
                     &band_state.clip_region,
@@ -5256,6 +5266,9 @@ fn render_element(
                     );
                     band_state.cmyk_buffer = Some(cmyk_buf);
                     band_state.restore_spot_mask(spot_mask);
+                }
+                if let Some(pixels) = cmyk_composite {
+                    apply_cmyk_composite(pixmap, band_state, &pixels);
                 }
             }
         }
@@ -6563,6 +6576,7 @@ fn render_group(
         knockout_painter_pass: ctx.knockout_painter_pass,
         // The children of this group see *this* group as their parent.
         parent_group_isolated: params.isolated,
+        blending_cmyk: blends_in_cmyk(params.color_space, ctx.blending_cmyk),
         alpha_extraction_pass: ctx.alpha_extraction_pass,
         layer_set: ctx.layer_set,
         clip_neighbours: ctx.clip_neighbours,
@@ -6604,6 +6618,7 @@ fn render_group(
             };
             let iso_ctx = RenderContext {
                 parent_group_isolated: true,
+                blending_cmyk: blends_in_cmyk(params.color_space, ctx.blending_cmyk),
                 alpha_extraction_pass: true,
                 ..group_ctx
             };
@@ -7115,6 +7130,7 @@ fn render_knockout_group(
         // children effectively see this group's "fresh" backdrop. Treat the
         // knockout group as isolated for the purposes of the inner CMYK rule.
         parent_group_isolated: true,
+        blending_cmyk: blends_in_cmyk(params.color_space, ctx.blending_cmyk),
         alpha_extraction_pass: false,
         layer_set: ctx.layer_set,
         clip_neighbours: ctx.clip_neighbours,
@@ -7558,6 +7574,7 @@ fn render_soft_masked(
         opm_zero_transparent: ctx.opm_zero_transparent,
         knockout_painter_pass: ctx.knockout_painter_pass,
         parent_group_isolated: ctx.parent_group_isolated,
+        blending_cmyk: ctx.blending_cmyk,
         // Soft masks render into their own independent offscreen and must
         // not inherit the alpha extraction pass — their groups need normal
         // backdrop preloading regardless of the outer extraction context.
@@ -8136,6 +8153,7 @@ fn rasterize_mask(
         opm_zero_transparent: false,
         knockout_painter_pass: KnockoutPainterPass::None,
         parent_group_isolated: false,
+        blending_cmyk: false,
         alpha_extraction_pass: false,
         layer_set,
         clip_neighbours,
@@ -8783,6 +8801,7 @@ fn paint_pattern_fill(
                     opm_zero_transparent: params.overprint_mode == 1,
                     knockout_painter_pass: ctx.knockout_painter_pass,
                     parent_group_isolated: ctx.parent_group_isolated,
+                    blending_cmyk: ctx.blending_cmyk,
                     alpha_extraction_pass: ctx.alpha_extraction_pass,
                     layer_set: ctx.layer_set,
                     // A tile is a list of its own, in a space of its own.
@@ -8870,6 +8889,7 @@ fn paint_pattern_fill(
                 opm_zero_transparent: params.overprint_mode == 1,
                 knockout_painter_pass: ctx.knockout_painter_pass,
                 parent_group_isolated: ctx.parent_group_isolated,
+                blending_cmyk: ctx.blending_cmyk,
                 alpha_extraction_pass: ctx.alpha_extraction_pass,
                 layer_set: ctx.layer_set,
                 // A tile is a list of its own, in a space of its own.
@@ -9921,6 +9941,7 @@ impl OutputDevice for SkiaDevice {
                 opm_zero_transparent: false,
                 knockout_painter_pass: KnockoutPainterPass::None,
                 parent_group_isolated: false,
+                blending_cmyk: false,
                 alpha_extraction_pass: false,
                 layer_set: &self.layer_set,
                 clip_neighbours: None,
@@ -11010,6 +11031,189 @@ fn update_cmyk_buffer_for_fill(
                     spot_mask[mi] = 1;
                 }
             }
+        }
+    }
+}
+
+/// Whether a group composites in DeviceCMYK: it names DeviceCMYK, or names
+/// no colour space and its parent does (PDF 2.0 §11.4.7).
+fn blends_in_cmyk(
+    color_space: stet_graphics::display_list::GroupColorSpace,
+    parent_cmyk: bool,
+) -> bool {
+    use stet_graphics::display_list::GroupColorSpace;
+    match color_space {
+        GroupColorSpace::DeviceCMYK => true,
+        GroupColorSpace::Inherited => parent_cmyk,
+        GroupColorSpace::DeviceGray | GroupColorSpace::DeviceRGB => false,
+    }
+}
+
+/// A pixel a fill composites in CMYK: its index in the coverage mask, its new
+/// colour and its new CMYK.
+struct CmykAlphaPixel {
+    index: usize,
+    rgb: [u8; 3],
+    cmyk: [f32; 4],
+}
+
+/// The pixels of a DeviceCMYK fill with constant alpha or a blend mode that
+/// composite in CMYK, worked out before the fill is painted; `None` when the
+/// fill does not composite in CMYK.
+///
+/// A PDF/X document (an output intent, so `proofing_enabled`) composites in
+/// DeviceCMYK, as stet already does for the blend modes of its groups. A
+/// single fill with constant alpha or a blend mode was still composited by
+/// tiny-skia with both colours converted to sRGB, so CMYK white at `ca 0.75`
+/// over 100 % magenta came out darker than the 25 % magenta compositing in
+/// CMYK gives (PDF 2.0 §11.3.4; GWG 16.8, "Inner Glow", paints it with
+/// `/BM /Screen`). Here the fill's native CMYK is blended with the
+/// backdrop's CMYK from the parallel buffer
+/// ([`blend_cmyk_separable_channel`], [`blend_cmyk_nonseparable`]), mixed
+/// with the backdrop by the fill's alpha and coverage (PDF 2.0 §11.3.6 for an
+/// opaque backdrop), and converted once.
+///
+/// Only where the painting composites in DeviceCMYK (`blending_cmyk`: the
+/// page group's colour space, or that of the innermost group naming one),
+/// and only for a fill of DeviceCMYK; strokes, text, images, shadings and
+/// fills in other colour spaces keep compositing in sRGB.
+///
+/// A pixel takes part only when the buffer is known to hold what the pixmap
+/// shows: the pixel is opaque, has no spot contribution, and its buffered
+/// CMYK converts to its colour. Its share of the fill's coverage, the
+/// fill's own anti-aliased edge included, scales the fill's alpha. Where
+/// the buffer does not match (a transparent backdrop in an isolated group,
+/// the anti-aliased edge of an earlier paint, whose full colour the buffer
+/// records; a shading or image the buffer does not follow exactly) the
+/// pixel keeps the sRGB composite the fill paints.
+fn cmyk_composite_pixels(
+    pixmap: &Pixmap,
+    band_state: &BandState,
+    path: &PsPath,
+    params: &FillParams,
+    ctx: &RenderContext<'_>,
+) -> Option<Vec<CmykAlphaPixel>> {
+    if !ctx.blending_cmyk {
+        return None;
+    }
+    let icc = ctx.icc.filter(|icc| icc.proofing_enabled())?;
+    let cmyk_buf = band_state.cmyk_buffer.as_deref()?;
+    let (src_c, src_m, src_y, src_k) = params.color.native_cmyk?;
+    if !(params.alpha > 0.0 && params.alpha <= 1.0)
+        || (params.alpha == 1.0 && params.blend_mode == 0)
+        || !params.is_device_cmyk
+        || ctx.knockout_painter_pass != KnockoutPainterPass::None
+        || ctx.alpha_extraction_pass
+    {
+        return None;
+    }
+    let intent = stet_graphics::icc::intent_from_byte(params.rendering_intent);
+    let to_rgb = |c: f64, m: f64, y: f64, k: f64| {
+        icc.convert_cmyk_readonly_with_intent(c, m, y, k, intent)
+            .map(|(r, g, b)| [r, g, b].map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8))
+    };
+
+    let skia_path = build_skia_path(path)?;
+    let mut coverage_mask = Mask::new(ctx.out_w, ctx.out_h)?;
+    let transform = ctx.transform(&params.ctm);
+    coverage_mask.fill_path(
+        &skia_path,
+        to_fill_rule(&params.fill_rule),
+        !ctx.no_aa,
+        transform,
+    );
+    let cov_data = coverage_mask.data();
+    let (mut bx0, mut by0, mut bx1, mut by1) =
+        path_device_bbox(&skia_path, transform, ctx.out_w, ctx.out_h);
+    let clip_data: Option<&[u8]> = match &band_state.clip_region {
+        Some(ClipRegion::Mask(m)) => Some(m.data()),
+        Some(ClipRegion::Rect(r, _)) => {
+            bx0 = bx0.max(r.x0 as usize);
+            by0 = by0.max(r.y0 as usize);
+            bx1 = bx1.min(r.x1 as usize);
+            by1 = by1.min(r.y1 as usize);
+            None
+        }
+        None => None,
+    };
+    let spot_mask = band_state.spot_mask.as_deref();
+    let px_data = pixmap.data();
+    let stride = ctx.out_w as usize;
+    let alpha = params.alpha as f32;
+
+    let mut pixels = Vec::new();
+    for y in by0..by1 {
+        for x in bx0..bx1 {
+            let mi = y * stride + x;
+            let mut cov = cov_data[mi] as f32 / 255.0;
+            if let Some(clip) = clip_data {
+                cov *= clip[mi] as f32 / 255.0;
+            }
+            let pi = mi * 4;
+            if cov <= 0.0 || px_data[pi + 3] != 255 || spot_mask.is_some_and(|m| m[mi] != 0) {
+                continue;
+            }
+            let ci = mi * 4;
+            let cur = [
+                cmyk_buf[ci],
+                cmyk_buf[ci + 1],
+                cmyk_buf[ci + 2],
+                cmyk_buf[ci + 3],
+            ];
+            let Some(shown) = to_rgb(cur[0].into(), cur[1].into(), cur[2].into(), cur[3].into())
+            else {
+                continue;
+            };
+            let matches = (0..3).all(|i| shown[i].abs_diff(px_data[pi + i]) <= 2);
+            if !matches {
+                continue;
+            }
+            let backdrop = cur.map(f64::from);
+            let source = [src_c, src_m, src_y, src_k];
+            let blended = match params.blend_mode {
+                0 => source,
+                12..=15 => blend_cmyk_nonseparable(backdrop, source, params.blend_mode),
+                mode => std::array::from_fn(|i| {
+                    blend_cmyk_separable_channel(backdrop[i], source[i], mode)
+                }),
+            };
+            let a = alpha * cov;
+            let cmyk: [f32; 4] = std::array::from_fn(|i| cur[i] + a * (blended[i] as f32 - cur[i]));
+            let Some(rgb) = to_rgb(
+                cmyk[0].into(),
+                cmyk[1].into(),
+                cmyk[2].into(),
+                cmyk[3].into(),
+            ) else {
+                continue;
+            };
+            pixels.push(CmykAlphaPixel {
+                index: mi,
+                rgb,
+                cmyk,
+            });
+        }
+    }
+    Some(pixels)
+}
+
+/// Writes the pixels [`cmyk_composite_pixels`] worked out over what the
+/// fill painted in sRGB, and their CMYK into the parallel buffer.
+fn apply_cmyk_composite(
+    pixmap: &mut Pixmap,
+    band_state: &mut BandState,
+    pixels: &[CmykAlphaPixel],
+) {
+    let px_data = pixmap.data_mut();
+    for pixel in pixels {
+        let pi = pixel.index * 4;
+        px_data[pi..pi + 3].copy_from_slice(&pixel.rgb);
+        px_data[pi + 3] = 255;
+    }
+    if let Some(cmyk_buf) = band_state.cmyk_buffer.as_deref_mut() {
+        for pixel in pixels {
+            let ci = pixel.index * 4;
+            cmyk_buf[ci..ci + 4].copy_from_slice(&pixel.cmyk);
         }
     }
 }
@@ -12657,6 +12861,8 @@ fn render_banded_to_sink(
                     opm_zero_transparent: false,
                     knockout_painter_pass: KnockoutPainterPass::None,
                     parent_group_isolated: false,
+                    blending_cmyk: list.page_group_color_space()
+                        == stet_graphics::display_list::GroupColorSpace::DeviceCMYK,
                     alpha_extraction_pass: false,
                     layer_set,
                     clip_neighbours: Some(&clip_neighbours),
@@ -14133,6 +14339,8 @@ fn render_region_prepared_inner(
                 opm_zero_transparent: false,
                 knockout_painter_pass: KnockoutPainterPass::None,
                 parent_group_isolated: false,
+                blending_cmyk: list.page_group_color_space()
+                    == stet_graphics::display_list::GroupColorSpace::DeviceCMYK,
                 alpha_extraction_pass: false,
                 layer_set,
                 clip_neighbours: Some(&prepared.clip_neighbours),
@@ -14318,6 +14526,8 @@ fn render_region_single_band_inner(
                 opm_zero_transparent: false,
                 knockout_painter_pass: KnockoutPainterPass::None,
                 parent_group_isolated: false,
+                blending_cmyk: list.page_group_color_space()
+                    == stet_graphics::display_list::GroupColorSpace::DeviceCMYK,
                 alpha_extraction_pass: false,
                 layer_set,
                 clip_neighbours: Some(&prepared.clip_neighbours),
@@ -15620,6 +15830,8 @@ pub fn render_region_with_background(
                 opm_zero_transparent: false,
                 knockout_painter_pass: KnockoutPainterPass::None,
                 parent_group_isolated: false,
+                blending_cmyk: list.page_group_color_space()
+                    == stet_graphics::display_list::GroupColorSpace::DeviceCMYK,
                 alpha_extraction_pass: false,
                 layer_set: &layer_set,
                 clip_neighbours: Some(&clip_neighbours),
