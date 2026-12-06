@@ -102,8 +102,15 @@ fn page_of(content: &[u8]) -> Vec<u8> {
 /// the most memory live while it was drawn, beyond the decoded content
 /// stream, which is `content_len` bytes. The stream takes up to twice that
 /// while it is decoded, as its buffer grows.
+///
+/// The document reads nothing from the machine, so the peak measures the
+/// page and not the host: with host files on, the first page drawn looks
+/// for a system CMYK profile, and on a machine that has one (macOS ships
+/// several in `/Library/ColorSync/Profiles`) loading it took 7.4 MB of the
+/// allowance and failed `a_dictionary_operand_past_the_allowance_is_read_past`.
 fn draw(pdf: &[u8], content_len: usize) -> (DisplayList, Vec<(ParsePhase, Severity)>, usize) {
-    let doc = PdfDocument::from_bytes(pdf).unwrap();
+    let mut doc = PdfDocument::from_bytes(pdf).unwrap();
+    doc.set_host_files(false);
     let before = LIVE.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);
     let list = doc.render_page(0, 72.0).unwrap();
