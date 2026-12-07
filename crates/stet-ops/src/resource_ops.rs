@@ -195,6 +195,14 @@ pub fn op_defineresource(ctx: &mut Context) -> Result<(), PsError> {
         return Ok(());
     };
 
+    // A CIDFont gets the entries defineresource inserts (PLRM 3e Table 5.12
+    // and §5.11.1), whatever the category's DefineResource does with it.
+    if ctx.names.find(b"CIDFont") == Some(cat_name)
+        && let PsValue::Dict(cidfont) = ctx.o_stack.peek(1)?.value
+    {
+        crate::cid_ops::complete_cidfont(ctx, cidfont);
+    }
+
     // Look up DefineResource in impl dict
     let def_key = DictKey::Name(ctx.name_cache.n_define_resource);
     let def_proc = ctx.dicts.get(impl_entity, &def_key);

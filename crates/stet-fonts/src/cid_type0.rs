@@ -13,6 +13,10 @@
 //! tables (`CIDMapOffset`, `FDBytes`, `GDBytes`, and the Private dict's
 //! `SubrMapOffset`, `SDBytes`, `SubrCount`) come from PostScript
 //! dictionaries, which the caller reads.
+//!
+//! A font with a `GlyphDirectory` keeps its charstrings there instead, one
+//! entry per CID, and its glyph data holds at most the subroutines;
+//! [`directory_glyph`] reads one entry.
 
 /// Largest `FDBytes` / `GDBytes` / `SDBytes` accepted. They are byte widths
 /// of offsets into the glyph data, so four already addresses 4 GB;
@@ -83,6 +87,25 @@ impl CidMap {
         }
         Some((fd, data.get(start..end)?))
     }
+}
+
+/// The FD index and charstring of one `GlyphDirectory` entry, or `None`
+/// when the entry holds no glyph.
+///
+/// A font with a `GlyphDirectory` keeps each glyph there rather than in
+/// the glyph data: the CID indexes the directory (an array or a dict, which
+/// the caller reads), and each entry is a string of the FD index, `FDBytes`
+/// wide and big-endian, followed by the charstring (PLRM 3e §5.11.1,
+/// "GlyphDirectory for Type 0 CIDFonts"). Adobe Illustrator embeds subset
+/// CIDFonts this way. An entry shorter than its FD index, or with an empty
+/// charstring, has no glyph, as an empty charstring in the CID map has
+/// none.
+pub fn directory_glyph(entry: &[u8], fd_bytes: usize) -> Option<(usize, &[u8])> {
+    if fd_bytes > MAX_OFFSET_BYTES {
+        return None;
+    }
+    let (fd, charstring) = entry.split_at_checked(fd_bytes)?;
+    (!charstring.is_empty()).then(|| (read_be(fd), charstring))
 }
 
 /// A Private dict's subroutines, sliced out of `data`: `SubrCount + 1`
@@ -160,6 +183,21 @@ mod tests {
         assert!(CidMap::new(1, 0, 5, 2).is_err());
         assert!(CidMap::new(1, 0, 1, 0).is_err());
         assert!(CidMap::new(1, 0, 1, 5).is_err());
+    }
+
+    #[test]
+    fn a_directory_entry_is_its_fd_index_then_its_charstring() {
+        assert_eq!(directory_glyph(b"\x01abc", 1), Some((1, &b"abc"[..])));
+        assert_eq!(
+            directory_glyph(b"\x01\x02abc", 2),
+            Some((0x0102, &b"abc"[..]))
+        );
+        // FDBytes 0: every glyph uses FD 0.
+        assert_eq!(directory_glyph(b"abc", 0), Some((0, &b"abc"[..])));
+        // Too short for its FD index, or no charstring after it.
+        assert_eq!(directory_glyph(b"", 1), None);
+        assert_eq!(directory_glyph(b"\x01", 1), None);
+        assert_eq!(directory_glyph(b"\x01abc", 5), None);
     }
 
     #[test]

@@ -149,13 +149,13 @@ struct FdType1 {
     /// `lenIV`, with −1 (unencrypted) as the `usize::MAX` sentinel
     /// [`charstring::decrypt_charstring`] expects.
     len_iv: usize,
-    /// Subroutines, sliced out of `GlyphData` through the Private dict's
-    /// `SubrMapOffset` / `SDBytes` / `SubrCount`.
+    /// Subroutines: the Private dict's `Subrs` array, or sliced out of
+    /// `GlyphData` through its `SubrMapOffset` / `SDBytes` / `SubrCount`.
     subrs: Vec<Vec<u8>>,
 }
 
-/// A CIDFontType 0 font whose glyphs are Type 1 charstrings in `GlyphData`,
-/// the form `StartData` builds (Adobe TN 5014).
+/// A CIDFontType 0 font whose glyphs are Type 1 charstrings: in `GlyphData`,
+/// the form `StartData` builds (Adobe TN 5014), or in `GlyphDirectory`.
 ///
 /// `GlyphData` begins, at `CIDMapOffset`, with the CID map
 /// ([`CidMap`]). Each entry's FD index picks the `FDArray` font whose
@@ -163,31 +163,112 @@ struct FdType1 {
 /// maps the glyph into the CIDFont's font space. Subroutines are optional:
 /// Ghostscript reads them only when `SubrCount` is present
 /// (`gs_cidfn.ps`), and fonts without any omit all three keys.
+///
+/// A font with a `GlyphDirectory` keeps its glyphs there instead (see
+/// [`GlyphSource::Directory`]), and its `GlyphData`, when it has one, holds
+/// only subroutines. Adobe Illustrator embeds subset CIDFonts this way.
 pub(crate) struct Type1CidFont {
-    glyph_data: (EntityId, u32, u32),
-    map: CidMap,
+    glyphs: GlyphSource,
     fds: Vec<FdType1>,
 }
 
+/// Where a [`Type1CidFont`] finds the charstring of a CID.
+enum GlyphSource {
+    /// Through the CID map at `CIDMapOffset` in `GlyphData`.
+    Map {
+        glyph_data: (EntityId, u32, u32),
+        map: CidMap,
+    },
+    /// In `GlyphDirectory`: the CID indexes it, and each entry is an FD
+    /// index (`FDBytes` wide) followed by the charstring (PLRM 3e §5.11.1,
+    /// "GlyphDirectory for Type 0 CIDFonts"); any CID map in `GlyphData` is
+    /// ignored. Read at each lookup, not copied, so a glyph the program adds
+    /// after the font was first shown is found (PLRM 3e §5.9.4).
+    Directory {
+        directory: Directory,
+        fd_bytes: usize,
+        /// `CIDCount`: CIDs from it up are undefined glyphs (Table 5.13).
+        cid_count: Option<usize>,
+    },
+}
+
+/// A `GlyphDirectory`: an array indexed by CID or a dict keyed by it.
+enum Directory {
+    Array {
+        entity: EntityId,
+        start: u32,
+        len: u32,
+    },
+    Dict(EntityId),
+}
+
+impl Directory {
+    fn of(ctx: &Context, cidfont: EntityId) -> Option<Self> {
+        match get(ctx, cidfont, b"GlyphDirectory")?.value {
+            PsValue::Array { entity, start, len } => Some(Self::Array { entity, start, len }),
+            PsValue::Dict(entity) => Some(Self::Dict(entity)),
+            _ => None,
+        }
+    }
+
+    /// The entry for `cid`: a string, or `None` for a null element, a
+    /// missing key or anything else.
+    fn entry<'c>(&self, ctx: &'c Context, cid: usize) -> Option<&'c [u8]> {
+        let obj = match *self {
+            Self::Array { entity, start, len } => {
+                let index = u32::try_from(cid).ok().filter(|&i| i < len)?;
+                ctx.arrays.get_element(entity, start + index)
+            }
+            Self::Dict(entity) => ctx
+                .dicts
+                .get(entity, &DictKey::Int(i64::try_from(cid).ok()?))?,
+        };
+        match obj.value {
+            PsValue::String { entity, start, len } => Some(ctx.strings.get(entity, start, len)),
+            _ => None,
+        }
+    }
+}
+
 impl Type1CidFont {
-    /// Read the font's parameters, or `None` when `cidfont` has no string
-    /// `GlyphData` (a CFF CIDFont, or one this does not support).
+    /// Read the font's parameters, or `None` when `cidfont` has neither a
+    /// string `GlyphData` nor, as a CIDFontType 0 font, a `GlyphDirectory`
+    /// (a CFF CIDFont, or one this does not support).
     ///
     /// Resolved once per show operation: subroutines are copied out here
     /// rather than per glyph.
     pub(crate) fn of(ctx: &Context, cidfont: EntityId) -> Result<Option<Self>, PsError> {
         let glyph_data = match get(ctx, cidfont, b"GlyphData").map(|o| o.value) {
-            Some(PsValue::String { entity, start, len }) => (entity, start, len),
-            _ => return Ok(None),
+            Some(PsValue::String { entity, start, len }) => Some((entity, start, len)),
+            _ => None,
         };
-        let fd_bytes = get_usize(ctx, cidfont, b"FDBytes").ok_or(PsError::InvalidFont)?;
-        let gd_bytes = get_usize(ctx, cidfont, b"GDBytes").ok_or(PsError::InvalidFont)?;
-        let cid_count = get_usize(ctx, cidfont, b"CIDCount").ok_or(PsError::InvalidFont)?;
-        let cid_map_offset = get_usize(ctx, cidfont, b"CIDMapOffset").unwrap_or(0);
-        let map = CidMap::new(cid_count, cid_map_offset, fd_bytes, gd_bytes)
-            .map_err(|_| PsError::InvalidFont)?;
+        // A TrueType (Type 2) CIDFont has a GlyphDirectory too, of glyf
+        // data; only a Type 0 CIDFont's holds Type 1 charstrings.
+        let directory = (get_usize(ctx, cidfont, b"CIDFontType") == Some(0))
+            .then(|| Directory::of(ctx, cidfont))
+            .flatten();
+        let fd_bytes = || get_usize(ctx, cidfont, b"FDBytes").ok_or(PsError::InvalidFont);
+        let glyphs = match (directory, glyph_data) {
+            (Some(directory), _) => GlyphSource::Directory {
+                directory,
+                fd_bytes: fd_bytes()?,
+                cid_count: get_usize(ctx, cidfont, b"CIDCount"),
+            },
+            (None, Some(glyph_data)) => {
+                let gd_bytes = get_usize(ctx, cidfont, b"GDBytes").ok_or(PsError::InvalidFont)?;
+                let cid_count = get_usize(ctx, cidfont, b"CIDCount").ok_or(PsError::InvalidFont)?;
+                let cid_map_offset = get_usize(ctx, cidfont, b"CIDMapOffset").unwrap_or(0);
+                let map = CidMap::new(cid_count, cid_map_offset, fd_bytes()?, gd_bytes)
+                    .map_err(|_| PsError::InvalidFont)?;
+                GlyphSource::Map { glyph_data, map }
+            }
+            (None, None) => return Ok(None),
+        };
 
-        let data = ctx.strings.get(glyph_data.0, glyph_data.1, glyph_data.2);
+        // Subroutines a Private dict locates by offset live in GlyphData.
+        let data = glyph_data.map_or(&[][..], |(entity, start, len)| {
+            ctx.strings.get(entity, start, len)
+        });
         let fds = match get(ctx, cidfont, b"FDArray").map(|o| o.value) {
             Some(PsValue::Array { entity, start, len }) => (0..len)
                 .map(|i| match ctx.arrays.get_element(entity, start + i).value {
@@ -197,11 +278,7 @@ impl Type1CidFont {
                 .collect::<Result<Vec<_>, _>>()?,
             _ => return Err(PsError::InvalidFont),
         };
-        Ok(Some(Self {
-            glyph_data,
-            map,
-            fds,
-        }))
+        Ok(Some(Self { glyphs, fds }))
     }
 
     /// The outline and advance of `cid` in the CIDFont's font space (its
@@ -215,10 +292,22 @@ impl Type1CidFont {
         let Ok(cid) = usize::try_from(cid) else {
             return Ok(None);
         };
-        let data = ctx
-            .strings
-            .get(self.glyph_data.0, self.glyph_data.1, self.glyph_data.2);
-        let Some((fd, charstring)) = self.map.glyph(data, cid) else {
+        let found = match &self.glyphs {
+            GlyphSource::Map { glyph_data, map } => map.glyph(
+                ctx.strings.get(glyph_data.0, glyph_data.1, glyph_data.2),
+                cid,
+            ),
+            GlyphSource::Directory {
+                directory,
+                fd_bytes,
+                cid_count,
+            } => cid_count
+                .is_none_or(|count| cid < count)
+                .then(|| directory.entry(ctx, cid))
+                .flatten()
+                .and_then(|entry| cid_type0::directory_glyph(entry, *fd_bytes)),
+        };
+        let Some((fd, charstring)) = found else {
             return Ok(None); // missing glyph
         };
         let Some(fd) = self.fds.get(fd) else {
@@ -232,6 +321,78 @@ impl Type1CidFont {
         }
         Ok(Some(glyph))
     }
+}
+
+/// What `defineresource` adds to a CIDFontType 0 font that has no
+/// `FontMatrix` of its own (PLRM 3e §5.11.1, "Type 0 CIDFonts"):
+/// a `FontMatrix` of `[.001 0 0 .001 0 0]`, "since Type 0 CIDFonts, like
+/// Type 1 fonts, are usually defined in terms of a 1000-unit glyph
+/// coordinate system", and in each `FDArray` font a `FontMatrix` scaled by
+/// 1000 to make up for it.
+///
+/// A glyph's coordinate system is its FD's matrix followed by the
+/// CIDFont's, so the glyphs land where they would have; what changes is
+/// that the CIDFont's space is the 1000-unit space its metrics are given
+/// in. Adobe Illustrator embeds CIDFonts this way, with `[.001 0 0 .001 0 0]`
+/// in every FD and none in the CIDFont. Without the rule each glyph went
+/// through the FD's .001 and then the .001 a font without a matrix is
+/// read with, a thousandth of its size.
+///
+/// As Ghostscript does, matrices are replaced rather than changed in place,
+/// and in dictionaries that are read-only too. Unlike Ghostscript, an FD
+/// listed twice in `FDArray` is scaled once, and an FD without a 6-number
+/// `FontMatrix` is left as it is rather than raising `undefined`. Each new
+/// matrix is allocated in the VM of the dictionary it is stored in, and the
+/// writes are copy-on-write, so `restore` takes them back.
+pub(crate) fn complete_cidfont(ctx: &mut Context, cidfont: EntityId) {
+    if get_usize(ctx, cidfont, b"CIDFontType") != Some(0)
+        || get(ctx, cidfont, b"FontMatrix").is_some()
+    {
+        return;
+    }
+    let fm_key = DictKey::Name(ctx.name_cache.n_font_matrix);
+    let mut fds: Vec<EntityId> = Vec::new();
+    if let Some(PsValue::Array { entity, start, len }) =
+        get(ctx, cidfont, b"FDArray").map(|o| o.value)
+    {
+        for i in 0..len {
+            if let PsValue::Dict(fd) = ctx.arrays.get_element(entity, start + i).value
+                && !fds.contains(&fd)
+            {
+                fds.push(fd);
+            }
+        }
+    }
+    for fd in fds {
+        let Some(PsValue::Array {
+            entity,
+            start,
+            len: 6,
+        }) = ctx.dicts.get(fd, &fm_key).map(|o| o.value)
+        else {
+            continue;
+        };
+        let Some(scaled) = ctx
+            .arrays
+            .get(entity, start, 6)
+            .iter()
+            .map(|v| v.as_f64().map(|v| PsObject::real(v * 1000.0)))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let matrix = crate::vm_ops::alloc_array_from_in(ctx, &scaled, fd.is_global());
+        ctx.dict_put_cow(fd, fm_key.clone(), PsObject::array(matrix, 6));
+    }
+    let top = [0.001, 0.0, 0.0, 0.001, 0.0, 0.0].map(|v| {
+        if v == 0.0 {
+            PsObject::int(0)
+        } else {
+            PsObject::real(v)
+        }
+    });
+    let matrix = crate::vm_ops::alloc_array_from_in(ctx, &top, cidfont.is_global());
+    ctx.dict_put_cow(cidfont, fm_key, PsObject::array(matrix, 6));
 }
 
 /// Resolve one `FDArray` font against the glyph data its subroutines live in.
@@ -260,15 +421,38 @@ fn fd_type1(ctx: &Context, fd: EntityId, data: &[u8]) -> Result<FdType1, PsError
     } else {
         len_iv as usize
     };
-    let subrs = private
-        .map(|p| subrs_from_map(ctx, p, data))
-        .transpose()?
-        .unwrap_or_default();
+    let subrs = match private {
+        Some(p) => match subrs_from_array(ctx, p) {
+            Some(subrs) => subrs,
+            None => subrs_from_map(ctx, p, data)?,
+        },
+        None => Vec::new(),
+    };
     Ok(FdType1 {
         font_matrix,
         len_iv,
         subrs,
     })
+}
+
+/// A Private dict's subroutines as a `Subrs` array of strings, the usual
+/// form; the offsets of Table 5.15 replace it only when it is absent (PLRM
+/// 3e §5.11.1). `None` when there is no `Subrs` array. An element that is
+/// not a string is an empty subroutine, so the numbering of the rest holds.
+fn subrs_from_array(ctx: &Context, private: EntityId) -> Option<Vec<Vec<u8>>> {
+    let PsValue::Array { entity, start, len } = get(ctx, private, b"Subrs")?.value else {
+        return None;
+    };
+    Some(
+        (0..len)
+            .map(|i| match ctx.arrays.get_element(entity, start + i).value {
+                PsValue::String { entity, start, len } => {
+                    ctx.strings.get(entity, start, len).to_vec()
+                }
+                _ => Vec::new(),
+            })
+            .collect(),
+    )
 }
 
 /// A Private dict's subroutines, located by its `SubrMapOffset` /

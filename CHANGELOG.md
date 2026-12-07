@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Japanese text in Adobe Illustrator EPS files is drawn.** Illustrator
+  embeds a CID font's glyphs one by one in `GlyphDirectory`, adding
+  more as the document needs them, and stet looked for glyphs only in
+  the font's binary data, so the text vanished without an error, in
+  horizontal and vertical writing, and in PNG and PDF output alike. A
+  CIDFontType 0 font now takes its glyphs from `GlyphDirectory` when it
+  has one, including glyphs added after the font was first used, and
+  its subroutines from a `Subrs` array as well as from the binary data.
+  `defineresource` also now gives such a font the `FontMatrix` the PLRM
+  requires when it has none, `[.001 0 0 .001 0 0]`, scaling each of its
+  `FDArray` fonts' matrices by 1000 to match, as Ghostscript does;
+  without that the glyphs came out a thousandth of their size.
+  Reported by @gitmaru0 (#50).
+
 ## [0.12.0] — 2026-11-28
 
 ### Fixed

@@ -72,10 +72,17 @@ const ENDCHAR: i32 = 14;
 const CALLSUBR: i32 = 10;
 const RETURN: i32 = 11;
 
-/// The glyph data and header of `/T1CID`: CID 0 an empty `.notdef`
-/// advancing 250, CID 1 through FD 0 (identity, unencrypted), CID 2 through
-/// FD 1 (doubled, encrypted, drawn by a subroutine), CID 3 empty.
-fn font(binary: bool) -> Vec<u8> {
+/// The charstrings of the test fonts: an empty `.notdef` advancing 250, the
+/// square unencrypted (for FD 0, `lenIV -1`), and the square encrypted and
+/// drawn by `subr` (for FD 1, `lenIV` 4).
+struct Glyphs {
+    notdef: Vec<u8>,
+    cid1: Vec<u8>,
+    subr: Vec<u8>,
+    cid2: Vec<u8>,
+}
+
+fn glyphs() -> Glyphs {
     let notdef = ops(&[&[0, 250, HSBW], &[ENDCHAR]]);
     let square: &[&[i32]] = &[
         &[0, 500, HSBW],
@@ -100,6 +107,24 @@ fn font(binary: bool) -> Vec<u8> {
         &[CLOSEPATH],
         &[ENDCHAR],
     ]));
+    Glyphs {
+        notdef,
+        cid1,
+        subr,
+        cid2,
+    }
+}
+
+/// The glyph data and header of `/T1CID`: CID 0 an empty `.notdef`
+/// advancing 250, CID 1 through FD 0 (identity, unencrypted), CID 2 through
+/// FD 1 (doubled, encrypted, drawn by a subroutine), CID 3 empty.
+fn font(binary: bool) -> Vec<u8> {
+    let Glyphs {
+        notdef,
+        cid1,
+        subr,
+        cid2,
+    } = glyphs();
 
     // CID map: CIDCount 4 + 1 entries of FDBytes 1 + GDBytes 2.
     let map_len = 5 * 3;
@@ -157,8 +182,13 @@ fn font(binary: bool) -> Vec<u8> {
 /// Device bounding boxes of the fills `body` draws with `/F` at 100 points
 /// on a 400-point-high page at 72 dpi (device y is flipped).
 fn fills_with(binary: bool, body: &str) -> Vec<[f64; 4]> {
+    fills_in(&font(binary), body)
+}
+
+/// [`fills_with`] for the font `font_ps` defines as `/F`.
+fn fills_in(font_ps: &[u8], body: &str) -> Vec<[f64; 4]> {
     let mut ps = b"%!PS\n<< /PageSize [600 400] >> setpagedevice\n".to_vec();
-    ps.extend(font(binary));
+    ps.extend(font_ps);
     ps.extend(format!("/F findfont 100 scalefont setfont\n{body}\nshowpage\n").bytes());
     let mut interp = Interpreter::builder().build();
     let pages = interp.render_to_display_list(&ps, 72.0).expect("renders");
@@ -528,4 +558,261 @@ fn a_subset_cff_cidfont_draws_its_cids() {
 fn pdf_output_subsets_cff_cidfonts() {
     let ps = subset_cff_font();
     assert_same_fills(&ps_fills(&ps), &pdf_fills(&ps));
+}
+
+// ---------------------------------------------------------------------------
+// Glyphs in GlyphDirectory, and a CIDFont without a FontMatrix
+//
+// Adobe Illustrator embeds a subset CIDFont as `/T1GD` below is built (issue
+// #50): each glyph a string in `GlyphDirectory`, an FD index and then the
+// charstring (PLRM 3e §5.11.1), `GlyphData` holding only the subroutines, no
+// `FontMatrix` in the CIDFont and `[.001 0 0 .001 0 0]` in each FD. stet
+// read glyphs only through a CID map, so it found none, and the glyphs it
+// would have found went through the FD's .001 and the .001 a font without a
+// matrix was read with.
+
+/// How `/T1GD` keeps its glyphs.
+#[derive(Clone, Copy)]
+enum Directory {
+    /// A dict keyed by CID, with an extra glyph at CID 4, past `CIDCount`.
+    Dict,
+    /// An array indexed by CID, with `null` for CID 3.
+    Array,
+    /// A dict without CID 2, which a test adds after showing CID 1.
+    DictWithoutCid2,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let digits: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+    format!("<{digits}>")
+}
+
+/// `/T1GD`, the glyphs of [`font`] in a `GlyphDirectory`, composed as `/F`.
+/// FD 1's subroutine is in `GlyphData` through a subroutine map, or, with
+/// `subrs_array`, in a `Subrs` array and the font has no `GlyphData`.
+fn directory_font(directory: Directory, subrs_array: bool) -> Vec<u8> {
+    let g = glyphs();
+    let entry = |fd: u8, cs: &[u8]| hex(&[&[fd][..], cs].concat());
+    let (notdef, cid1, cid2) = (entry(0, &g.notdef), entry(0, &g.cid1), entry(1, &g.cid2));
+    let directory = match directory {
+        Directory::Dict => format!("<< 0 {notdef} 1 {cid1} 2 {cid2} 4 {cid1} >>"),
+        Directory::Array => format!("[ {notdef} {cid1} {cid2} null ]"),
+        Directory::DictWithoutCid2 => format!("<< 0 {notdef} 1 {cid1} >>"),
+    };
+    let (private1, glyph_data) = if subrs_array {
+        (format!("/Subrs [ {} ]", hex(&g.subr)), String::new())
+    } else {
+        // A subroutine map of two 2-byte offsets, then the subroutine.
+        let mut data = 4u16.to_be_bytes().to_vec();
+        data.extend((4 + g.subr.len() as u16).to_be_bytes());
+        data.extend(&g.subr);
+        (
+            "/SubrMapOffset 0 /SDBytes 2 /SubrCount 1".to_string(),
+            format!("/GlyphData {} def", hex(&data)),
+        )
+    };
+    format!(
+        "20 dict begin\n\
+         /CIDFontName /T1GD def /CIDFontType 0 def\n\
+         /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> def\n\
+         /FontBBox [0 0 1000 1000] def\n\
+         /CIDCount 4 def /FDBytes 1 def /GDBytes 1 def /CIDMapOffset 57 def\n\
+         /FDArray [\n\
+           << /FontType 1 /FontMatrix [0.001 0 0 0.001 0 0] /Private << /lenIV -1 >> >>\n\
+           << /FontType 1 /FontMatrix [0.002 0 0 0.002 0 0] /Private << {private1} >> >>\n\
+         ] def\n\
+         {glyph_data}\n\
+         /GlyphDirectory {directory} def\n\
+         CIDFontName currentdict end /CIDFont defineresource pop\n\
+         /F /Identity-H [/T1GD /CIDFont findresource] composefont pop\n"
+    )
+    .into_bytes()
+}
+
+/// Each form draws what the CID-map font [`font`] draws: the same squares in
+/// the same places, so the CIDFont's matrices combine as an Adobe CIDFont
+/// file's do.
+#[test]
+fn glyph_directory_glyphs_draw_as_glyph_data_glyphs_do() {
+    for (directory, subrs_array) in [
+        (Directory::Dict, false),
+        (Directory::Array, false),
+        (Directory::Dict, true),
+    ] {
+        let boxes = fills_in(
+            &directory_font(directory, subrs_array),
+            &format!("10 100 moveto <00010002> show {MARK}"),
+        );
+        assert_eq!(boxes.len(), 3, "{boxes:?}");
+        assert!(close(boxes[0], CID1_AT_10_100), "{:?}", boxes[0]);
+        assert!(close(boxes[1], CID2_AT_60_100), "{:?}", boxes[1]);
+        assert_eq!(marker_x(boxes[2]), 160.0);
+    }
+}
+
+/// CIDs from `CIDCount` up are undefined glyphs (PLRM 3e Table 5.13), even
+/// with an entry in the directory; a null element is no glyph. Both show
+/// CID 0, which draws nothing and advances 25 points.
+#[test]
+fn glyph_directory_cids_past_cid_count_or_null_are_missing() {
+    for (directory, cid) in [(Directory::Dict, "0004"), (Directory::Array, "0003")] {
+        let boxes = fills_in(
+            &directory_font(directory, false),
+            &format!("10 100 moveto <{cid}> show {MARK}"),
+        );
+        assert_eq!(boxes.len(), 1, "{cid}: {boxes:?}");
+        assert_eq!(marker_x(boxes[0]), 35.0, "{cid}");
+    }
+}
+
+/// The body of a page that shows CID 1, then adds CID 2 to the directory, as
+/// Illustrator's `AddGlyphs` does, and shows it (PLRM 3e §5.9.4).
+fn add_glyph_and_show() -> String {
+    let g = glyphs();
+    let cid2 = hex(&[&[1u8][..], &g.cid2].concat());
+    format!(
+        "10 100 moveto <0001> show\n\
+         /T1GD /CIDFont findresource /GlyphDirectory get 2 {cid2} put\n\
+         <0002> show {MARK}"
+    )
+}
+
+#[test]
+fn a_glyph_added_after_the_font_was_shown_is_drawn() {
+    let boxes = fills_in(
+        &directory_font(Directory::DictWithoutCid2, false),
+        &add_glyph_and_show(),
+    );
+    assert_eq!(boxes.len(), 3, "{boxes:?}");
+    assert!(close(boxes[0], CID1_AT_10_100), "{:?}", boxes[0]);
+    assert!(close(boxes[1], CID2_AT_60_100), "{:?}", boxes[1]);
+    assert_eq!(marker_x(boxes[2]), 160.0);
+}
+
+/// The page of [`add_glyph_and_show`] with `/T1GD` as `/F`, at 100 points.
+#[cfg(feature = "pdf-output")]
+fn directory_page(directory: Directory, subrs_array: bool, body: &str) -> Vec<u8> {
+    let mut ps = b"%!PS\n<< /PageSize [600 400] >> setpagedevice\n".to_vec();
+    ps.extend(directory_font(directory, subrs_array));
+    ps.extend(format!("/F findfont 100 scalefont setfont\n{body}\nshowpage\n").bytes());
+    ps
+}
+
+/// PDF output embeds GlyphDirectory fonts as CFF and draws them as the
+/// interpreter does, including a glyph added after the font was shown.
+#[cfg(feature = "pdf-output")]
+#[test]
+fn pdf_output_draws_glyph_directory_fonts_as_the_interpreter_does() {
+    let show = format!("10 100 moveto <0001000200030001> show {MARK}");
+    for ps in [
+        directory_page(Directory::Dict, false, &show),
+        directory_page(Directory::Array, true, &show),
+        directory_page(Directory::DictWithoutCid2, false, &add_glyph_and_show()),
+    ] {
+        let expected = ps_fills(&ps);
+        assert!(expected.len() >= 3, "{expected:?}");
+        assert_same_fills(&expected, &pdf_fills(&ps));
+    }
+}
+
+/// Runs `body` and returns what it prints.
+fn printed(body: &str) -> String {
+    let out = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut interp = Interpreter::builder().build();
+    interp.context().stdout = Box::new(Shared(out.clone()));
+    interp
+        .render(format!("%!PS\n{body}\n").as_bytes(), 72.0)
+        .expect("runs");
+    String::from_utf8_lossy(&out.borrow()).into_owned()
+}
+
+struct Shared(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+impl std::io::Write for Shared {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A CIDFontType 0 font named `/name` whose FDArray is `fd_array`, and
+/// procedures that print a matrix and a font's matrices: `(top FD0 FD1 …)`,
+/// `-` for a missing one.
+fn matrix_font(name: &str, top: &str, fd_array: &str) -> String {
+    format!(
+        "/pm {{ dup null eq {{ pop (-) print }} {{ {{ =only ( ) print }} forall }} ifelse (| ) print }} def\n\
+         /fm {{ dup /FontMatrix known {{ /FontMatrix get }} {{ pop null }} ifelse }} def\n\
+         /show-matrices {{ dup fm pm /FDArray get {{ fm pm }} forall (\\n) print }} def\n\
+         /{name} 20 dict begin\n\
+         /CIDFontName /{name} def /CIDFontType 0 def {top}\n\
+         /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> def\n\
+         /FontBBox [0 0 1000 1000] def /CIDCount 1 def /FDBytes 1 def /GDBytes 1 def\n\
+         /FDArray {fd_array} def /GlyphData <00> def\n\
+         currentdict end\n"
+    )
+}
+
+const FD_001: &str = "<< /FontMatrix [0.001 0 0 0.001 0 0] /Private << >> >>";
+const FD_002: &str = "<< /FontMatrix [0.002 0 0 0.001 5 0] /Private << >> >>";
+
+/// `defineresource` gives a CIDFontType 0 font without a `FontMatrix` the
+/// matrix `[.001 0 0 .001 0 0]` and scales each FD's by 1000 (PLRM 3e
+/// §5.11.1), as Ghostscript does; a font with its own is left as it is.
+#[test]
+fn defineresource_gives_a_cidfont_a_font_matrix_and_scales_its_fds() {
+    let out = printed(&format!(
+        "{}/CIDFont defineresource show-matrices\n\
+         {}/CIDFont defineresource show-matrices",
+        matrix_font("A", "", &format!("[ {FD_001} {FD_002} ]")),
+        matrix_font(
+            "B",
+            "/FontMatrix [0.002 0 0 0.002 0 0] def",
+            &format!("[ {FD_001} ]")
+        ),
+    ));
+    assert_eq!(
+        out,
+        "0.001 0 0 0.001 0 0 | 1.0 0.0 0.0 1.0 0.0 0.0 | 2.0 0.0 0.0 1.0 5000.0 0.0 | \n\
+         0.002 0 0 0.002 0 0 | 0.001 0 0 0.001 0 0 | \n"
+    );
+}
+
+/// An FD listed twice is scaled once (Ghostscript scales it twice, to
+/// ×1,000,000); a read-only FD is scaled anyway, as in Ghostscript; one
+/// without a `FontMatrix` is left without one.
+#[test]
+fn each_fd_is_scaled_once_read_only_or_not() {
+    let out = printed(&format!(
+        "/fd {FD_001} def\n\
+         {}/CIDFont defineresource show-matrices",
+        matrix_font(
+            "C",
+            "",
+            "[ fd fd << /FontMatrix [0.001 0 0 0.001 0 0] /Private << >> >> readonly \
+               << /Private << >> >> ]"
+        ),
+    ));
+    assert_eq!(
+        out,
+        "0.001 0 0 0.001 0 0 | 1.0 0.0 0.0 1.0 0.0 0.0 | 1.0 0.0 0.0 1.0 0.0 0.0 | \
+         1.0 0.0 0.0 1.0 0.0 0.0 | -| \n"
+    );
+}
+
+/// The new matrices are allocated in the VM of the dictionary that holds
+/// them, so a global font stays all global, and `restore` takes them back.
+#[test]
+fn the_new_matrices_are_in_the_fonts_vm_and_restore_takes_them_back() {
+    let out = printed(&format!(
+        "true setglobal {} false setglobal /CIDFont defineresource\n\
+         dup /FontMatrix get gcheck =only ( ) print\n\
+         /FDArray get 0 get /FontMatrix get gcheck =\n\
+         {}dup 3 1 roll save 3 1 roll /CIDFont defineresource pop restore show-matrices",
+        matrix_font("G", "", &format!("[ {FD_001} ]")),
+        matrix_font("L", "", &format!("[ {FD_001} ]")),
+    ));
+    assert_eq!(out, "true true\n-| 0.001 0 0 0.001 0 0 | \n");
 }

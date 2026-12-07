@@ -9,9 +9,10 @@
 //! up there, subset to the CIDs the document uses:
 //!
 //! - **Type 1 charstrings in `GlyphData`** (what `CIDInit`'s `StartData`
-//!   builds, and how pdftops writes CID fonts): each charstring is converted
-//!   to Type 2 by [`stet_fonts::type1_to_type2`] and the Private dict hints
-//!   are carried into the CFF Private DICTs.
+//!   builds, and how pdftops writes CID fonts) **or in `GlyphDirectory`**
+//!   (how Adobe Illustrator embeds subset CID fonts): each charstring is
+//!   converted to Type 2 by [`stet_fonts::type1_to_type2`] and the Private
+//!   dict hints are carried into the CFF Private DICTs.
 //! - **CFF loaded through `FontSetInit`** (`_CFFData`): the font is read
 //!   back out of its FontSet and written again with only the used glyphs.
 //!
@@ -31,6 +32,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use stet_core::dict::DictKey;
 use stet_core::font_snapshot::{Frozen, FrozenDict};
 use stet_fonts::cff_writer::{self, CidFont, FontDict, Glyph, PrivateDict};
 use stet_fonts::cid_type0::{self, CidMap};
@@ -46,7 +48,7 @@ use crate::pdf_writer::PdfWriter;
 
 /// Whether `cidfont` is a CIDFontType 0 font this module embeds.
 pub(crate) fn handles(fonts: &FontData, cidfont: &FrozenDict) -> bool {
-    glyph_data(fonts, cidfont).is_some() || cff_data(fonts, cidfont).is_some()
+    Type1Glyphs::of(fonts, cidfont).is_some() || cff_data(fonts, cidfont).is_some()
 }
 
 /// Widths of the used CIDs, in thousandths of text space, for positioning
@@ -267,8 +269,8 @@ fn prepare(
     cidfont: &Arc<FrozenDict>,
     used: &HashSet<u16>,
 ) -> Result<Prepared, String> {
-    let mut font = if let Some(data) = glyph_data(fonts, cidfont) {
-        prepare_glyph_data(fonts, cidfont, data, used)
+    let mut font = if let Some(glyphs) = Type1Glyphs::of(fonts, cidfont) {
+        prepare_glyph_data(fonts, cidfont, &glyphs?, used)
     } else if let Some((data, name)) = cff_data(fonts, cidfont) {
         prepare_cff(data, &name, used)
     } else {
@@ -298,25 +300,105 @@ struct SourceFd {
     private: PrivateDict,
 }
 
-/// A GlyphData (Type 1 charstring) CIDFont.
+/// Where a CIDFontType 0 font with Type 1 charstrings keeps them, as the
+/// interpreter reads them (`Type1CidFont` in `stet-ops`).
+enum Type1Glyphs<'d> {
+    /// Through the CID map at `CIDMapOffset` in `GlyphData`.
+    Map { data: &'d [u8], map: CidMap },
+    /// In `GlyphDirectory`, an array indexed by CID or a dict keyed by it,
+    /// each entry an FD index and a charstring (PLRM 3e §5.11.1); CIDs from
+    /// `CIDCount` up are undefined glyphs.
+    Directory {
+        directory: &'d Frozen,
+        fd_bytes: usize,
+        cid_count: Option<usize>,
+    },
+}
+
+impl<'d> Type1Glyphs<'d> {
+    /// The font's glyphs, `None` when it has neither form, or `Some(Err)`
+    /// when its parameters are unusable. Only a Type 0 CIDFont's
+    /// `GlyphDirectory` holds Type 1 charstrings: a TrueType CIDFont's holds
+    /// glyf data.
+    fn of(fonts: &FontData, cidfont: &'d FrozenDict) -> Option<Result<Self, String>> {
+        let int = |key: &[u8]| {
+            fonts
+                .get(cidfont, key)
+                .and_then(Frozen::as_i64)
+                .and_then(|v| usize::try_from(v).ok())
+        };
+        let directory = fonts
+            .get(cidfont, b"GlyphDirectory")
+            .filter(|d| matches!(d, Frozen::Array(_) | Frozen::Dict(_)))
+            .filter(|_| int(b"CIDFontType") == Some(0));
+        if let Some(directory) = directory {
+            return Some(
+                int(b"FDBytes")
+                    .ok_or_else(|| "no FDBytes".to_string())
+                    .map(|fd_bytes| Self::Directory {
+                        directory,
+                        fd_bytes,
+                        cid_count: int(b"CIDCount"),
+                    }),
+            );
+        }
+        let data = glyph_data(fonts, cidfont)?;
+        Some((|| {
+            let map = CidMap::new(
+                int(b"CIDCount").ok_or("no CIDCount")?,
+                int(b"CIDMapOffset").unwrap_or(0),
+                int(b"FDBytes").ok_or("no FDBytes")?,
+                int(b"GDBytes").ok_or("no GDBytes")?,
+            )?;
+            Ok(Self::Map { data, map })
+        })())
+    }
+
+    /// The FD index and charstring of `cid`, or `None` when the font has
+    /// no glyph for it.
+    fn glyph(&self, cid: usize) -> Option<(usize, &'d [u8])> {
+        match self {
+            Self::Map { data, map } => map.glyph(data, cid),
+            Self::Directory {
+                directory,
+                fd_bytes,
+                cid_count,
+            } => {
+                if cid_count.is_some_and(|count| cid >= count) {
+                    return None;
+                }
+                let entry = match directory {
+                    Frozen::Array(entries) => entries.get(cid)?,
+                    Frozen::Dict(dict) => dict.get(&DictKey::Int(i64::try_from(cid).ok()?))?,
+                    _ => return None,
+                };
+                match entry {
+                    Frozen::String(entry) => cid_type0::directory_glyph(entry, *fd_bytes),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// `CIDCount`, when the font gives one.
+    fn cid_count(&self) -> Option<usize> {
+        match self {
+            Self::Map { map, .. } => Some(map.cid_count()),
+            Self::Directory { cid_count, .. } => *cid_count,
+        }
+    }
+}
+
+/// A CIDFont of Type 1 charstrings, in `GlyphData` or `GlyphDirectory`.
 fn prepare_glyph_data(
     fonts: &FontData,
     cidfont: &FrozenDict,
-    data: &[u8],
+    glyphs: &Type1Glyphs<'_>,
     used: &HashSet<u16>,
 ) -> Result<Prepared, String> {
-    let int = |key: &[u8]| {
-        fonts
-            .get(cidfont, key)
-            .and_then(Frozen::as_i64)
-            .and_then(|v| usize::try_from(v).ok())
-    };
-    let map = CidMap::new(
-        int(b"CIDCount").ok_or("no CIDCount")?,
-        int(b"CIDMapOffset").unwrap_or(0),
-        int(b"FDBytes").ok_or("no FDBytes")?,
-        int(b"GDBytes").ok_or("no GDBytes")?,
-    )?;
+    // Subroutines a Private dict locates by offset live in GlyphData; a
+    // GlyphDirectory font may have none.
+    let data = glyph_data(fonts, cidfont).unwrap_or_default();
     let fds = match fonts.get(cidfont, b"FDArray") {
         Some(Frozen::Array(entries)) => entries
             .iter()
@@ -342,7 +424,7 @@ fn prepare_glyph_data(
     let found: Vec<(u16, usize, &[u8])> = cids
         .iter()
         .filter_map(|&cid| {
-            let (fd, cs) = map.glyph(data, usize::from(cid))?;
+            let (fd, cs) = glyphs.glyph(usize::from(cid))?;
             (fd < fds.len()).then_some((cid, fd, cs))
         })
         .collect();
@@ -384,7 +466,7 @@ fn prepare_glyph_data(
     cff.font_matrix = matrix_array(&top);
     cff.cid_count = cff
         .cid_count
-        .max(map.cid_count() as u32)
+        .max(glyphs.cid_count().unwrap_or(0) as u32)
         .max(converted.last().map_or(1, |&(cid, ..)| u32::from(cid) + 1));
     for &fd in &out_fds {
         let mut font_dict = FontDict::default();
@@ -599,9 +681,18 @@ fn source_fd(fonts: &FontData, fd: &FrozenDict, data: &[u8]) -> Result<SourceFd,
         Some(v) => usize::try_from(v).map_err(|_| "bad lenIV")?,
         None => 4,
     };
-    // Subroutines only when SubrCount is present, as in Ghostscript.
-    let subrs = match int(b"SubrCount") {
-        Some(count) => {
+    // A `Subrs` array is the usual form; the offsets of PLRM Table 5.15
+    // replace it, and are read only when SubrCount is present, as in
+    // Ghostscript.
+    let subrs = match (fonts.get(private, b"Subrs"), int(b"SubrCount")) {
+        (Some(Frozen::Array(subrs)), _) => subrs
+            .iter()
+            .map(|s| match s {
+                Frozen::String(s) => s.to_vec(),
+                _ => Vec::new(),
+            })
+            .collect(),
+        (_, Some(count)) => {
             let offset = |key: &[u8]| {
                 int(key)
                     .and_then(|v| usize::try_from(v).ok())
@@ -614,7 +705,7 @@ fn source_fd(fonts: &FontData, fd: &FrozenDict, data: &[u8]) -> Result<SourceFd,
                 usize::try_from(count).map_err(|_| "bad SubrCount")?,
             )?
         }
-        None => Vec::new(),
+        (_, None) => Vec::new(),
     };
     Ok(SourceFd {
         matrix,
