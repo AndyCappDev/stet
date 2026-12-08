@@ -119,6 +119,7 @@ pub const STAGES: &[StageFn; super::STAGES_COUNT] = &[
     xy_to_2pt_conical_greater,
     mask_2pt_conical_degenerates,
     apply_vector_mask,
+    channel_mask,
 ];
 
 pub fn fn_ptr(f: StageFn) -> *const () {
@@ -381,6 +382,28 @@ fn lerp_1_float(p: &mut Pipeline) {
     p.g = lerp(p.dg, p.g, c);
     p.b = lerp(p.db, p.b, c);
     p.a = lerp(p.da, p.a, c);
+
+    p.next_stage();
+}
+
+/// Keeps a channel the paint doesn't write where it was, measured from the
+/// top of the alpha: `d + (a − da)`, which composites the destination's
+/// `da − d` under the alpha the paint adds (`a − da`, which is
+/// `sa·(1 − da)` for every mode whose alpha is `sa + da − sa·da`). Before
+/// any coverage lerp, so a partly covered pixel adds partly.
+fn channel_mask(p: &mut Pipeline) {
+    let zero = f32x8::default();
+    let added = (p.a - p.da).max(zero);
+    let [r, g, b] = p.ctx.write_mask;
+    if !r {
+        p.r = (p.dr + added).min(p.a);
+    }
+    if !g {
+        p.g = (p.dg + added).min(p.a);
+    }
+    if !b {
+        p.b = (p.db + added).min(p.a);
+    }
 
     p.next_stage();
 }

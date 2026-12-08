@@ -2280,6 +2280,13 @@ struct RenderContext<'a> {
     /// or content, or inside a group drawn with alpha below 1 or a blend
     /// mode other than Normal. See [`paint_transfer`].
     transfer_suppressed: bool,
+    /// True while drawing the CMY pass of a page composited in CMYK
+    /// ([`cmyk_blend`]), where red, green and blue hold the complements
+    /// of C, M and Y. A paint's `painted_channels` there name the plates
+    /// an overprinting paint writes, and become its write mask
+    /// ([`RenderContext::write_mask`]); a soft mask's mask, which keeps
+    /// its real colours, is drawn with this false.
+    cmy_plane: bool,
 }
 
 /// Override mode applied to `render_group` while the knockout group renders
@@ -2296,6 +2303,17 @@ enum KnockoutPainterPass {
 }
 
 impl RenderContext<'_> {
+    /// The channels a paint writes: on the CMY pass, the plates named by
+    /// an overprinting paint's `painted_channels` (red, green and blue
+    /// standing for C, M and Y); everywhere else, all three.
+    fn write_mask(&self, painted_channels: u8) -> [bool; 3] {
+        use stet_graphics::device::{CMYK_C, CMYK_M, CMYK_Y};
+        if !self.cmy_plane || painted_channels & (CMYK_C | CMYK_M | CMYK_Y) == 0 {
+            return [true; 3];
+        }
+        [CMYK_C, CMYK_M, CMYK_Y].map(|bit| painted_channels & bit != 0)
+    }
+
     /// Where on this output two or more mesh shadings meet, if a mesh's
     /// own edge may be smooth here at all.
     fn mesh_crowd(&self) -> Option<MeshCrowdView<'_>> {
@@ -2810,6 +2828,7 @@ fn composite_non_isolated_group_cropped(
         opacity: params.alpha as f32,
         blend_mode: u8_to_blend_mode(params.blend_mode),
         quality: stet_tiny_skia::FilterQuality::Nearest,
+        ..Default::default()
     };
     target.draw_pixmap(
         crop_x,
@@ -2882,6 +2901,7 @@ fn composite_non_isolated_extracted(
         opacity: params.alpha as f32,
         blend_mode: u8_to_blend_mode(params.blend_mode),
         quality: stet_tiny_skia::FilterQuality::Nearest,
+        ..Default::default()
     };
     target.draw_pixmap(
         crop_x,
@@ -5230,12 +5250,13 @@ fn render_element(
                 ) else {
                     return;
                 };
-                let paint = to_paint_alpha(
+                let mut paint = to_paint_alpha(
                     &transfer_color(&params.color, transfer),
                     params.alpha,
                     params.blend_mode,
                     ctx.no_aa,
                 );
+                paint.write_mask = ctx.write_mask(params.painted_channels);
                 let transform = ctx.transform(&params.ctm);
 
                 let fill_rule = to_fill_rule(&params.fill_rule);
@@ -5378,15 +5399,19 @@ fn render_element(
                 band_state.restore_op_buffers(op_bg, op_touched);
                 band_state.restore_spot_mask(spot_mask);
             } else {
-                let paint = to_paint_alpha(
+                let mut paint = to_paint_alpha(
                     &transfer_color(&params.color, transfer),
                     params.alpha,
                     params.blend_mode,
                     ctx.no_aa,
                 );
+                paint.write_mask = ctx.write_mask(params.painted_channels);
                 // One of a run of lines side by side is painted with the
                 // run; any other line, and the first of a run, as itself.
-                let plain = !ctx.no_aa && params.alpha >= 1.0 && params.blend_mode == 0;
+                let plain = !ctx.no_aa
+                    && params.alpha >= 1.0
+                    && params.blend_mode == 0
+                    && paint.write_mask == [true; 3];
                 let in_run = plain
                     .then(|| {
                         let color = transfer_color(&params.color, transfer);
@@ -5541,6 +5566,7 @@ fn render_element(
                     quality: pp.quality,
                     opacity: params.alpha as f32,
                     blend_mode: u8_to_blend_mode(params.blend_mode),
+                    write_mask: ctx.write_mask(params.painted_channels),
                 };
                 pixmap.draw_pixmap(0, 0, img_pixmap, &img_paint, transform, mask_ref);
 
@@ -5677,6 +5703,7 @@ fn render_element(
                     quality: image_filter_quality(transform, params.interpolate),
                     opacity: params.alpha as f32,
                     blend_mode: u8_to_blend_mode(params.blend_mode),
+                    write_mask: ctx.write_mask(params.painted_channels),
                 };
                 pixmap.draw_pixmap(0, 0, img_pixmap, &img_paint, transform, mask_ref);
 
@@ -6575,6 +6602,7 @@ fn render_group(
         mesh_crowd: ctx.mesh_crowd,
         enclosing_clip: EnclosingClip::for_group(mask_ref, ctx.enclosing_clip, crop_x, crop_y),
         transfer_suppressed: group_suppresses_transfer(ctx.transfer_suppressed, params),
+        cmy_plane: ctx.cmy_plane,
     };
 
     let skip_indices = compute_obscured_fill_skips(elements);
@@ -6706,6 +6734,7 @@ fn render_group(
             opacity: effective_params.alpha as f32,
             blend_mode: u8_to_blend_mode(effective_params.blend_mode),
             quality: stet_tiny_skia::FilterQuality::Nearest,
+            ..Default::default()
         };
         pixmap.draw_pixmap(
             crop_x,
@@ -7127,6 +7156,7 @@ fn render_knockout_group(
         mesh_crowd: ctx.mesh_crowd,
         enclosing_clip: None,
         transfer_suppressed: group_suppresses_transfer(ctx.transfer_suppressed, params),
+        cmy_plane: ctx.cmy_plane,
     };
 
     // Persistent band state for clip tracking — clips must accumulate across
@@ -7573,6 +7603,7 @@ fn render_soft_masked(
         mesh_crowd: ctx.mesh_crowd,
         enclosing_clip: None,
         transfer_suppressed: true,
+        cmy_plane: ctx.cmy_plane,
     };
 
     // 1a. INLINE PATH: Mask form contains nested offscreens.
@@ -7601,6 +7632,8 @@ fn render_soft_masked(
                 image_cache: mask_images,
                 preprocessed: mask_preprocessed,
                 elem_idx: idx,
+                // The mask keeps its real colours.
+                cmy_plane: false,
                 ..sub_ctx
             };
             render_element(&mut mask_pixmap, &mut mask_band, elem, &elem_ctx);
@@ -8148,6 +8181,7 @@ fn rasterize_mask(
         mesh_crowd: None,
         enclosing_clip: None,
         transfer_suppressed: true,
+        cmy_plane: false,
     };
 
     // 5. Mask rendering doesn't participate in CMYK overprint compositing.
@@ -8796,6 +8830,7 @@ fn paint_pattern_fill(
                     mesh_crowd: None,
                     enclosing_clip: None,
                     transfer_suppressed: ctx.transfer_suppressed,
+                    cmy_plane: ctx.cmy_plane,
                 };
 
                 let mut tile_band = BandState {
@@ -8883,6 +8918,7 @@ fn paint_pattern_fill(
                 mesh_crowd: None,
                 enclosing_clip: None,
                 transfer_suppressed: ctx.transfer_suppressed,
+                cmy_plane: ctx.cmy_plane,
             };
             let mut part_bs = BandState {
                 clip_region: None,
@@ -8912,6 +8948,7 @@ fn paint_pattern_fill(
                 opacity: 1.0,
                 blend_mode: BlendMode::SourceOver,
                 quality: stet_tiny_skia::FilterQuality::Nearest,
+                ..Default::default()
             };
             onto.draw_pixmap(px, py, part.as_ref(), &paint, Transform::identity(), None);
         };
@@ -9184,6 +9221,7 @@ fn paint_pattern_fill(
                                         opacity: 1.0,
                                         blend_mode: BlendMode::SourceOver,
                                         quality: stet_tiny_skia::FilterQuality::Nearest,
+                                        ..Default::default()
                                     };
                                     tile_buf.draw_pixmap(0, 0, img_ref, &paint, combined, clip_ref);
                                 }
@@ -9796,6 +9834,7 @@ impl OutputDevice for SkiaDevice {
             quality: image_filter_quality(transform, params.interpolate),
             opacity: params.alpha as f32,
             blend_mode: u8_to_blend_mode(params.blend_mode),
+            ..Default::default()
         };
         self.pixmap
             .draw_pixmap(0, 0, img_pixmap, &paint, transform, mask_ref);
@@ -9933,6 +9972,7 @@ impl OutputDevice for SkiaDevice {
                 mesh_crowd: None,
                 enclosing_clip: None,
                 transfer_suppressed: false,
+                cmy_plane: false,
             };
             render_pattern_fill(&mut self.pixmap, &mut band_state, params, &ctx);
         }
@@ -12552,7 +12592,7 @@ fn render_banded_to_sink(
     };
     let preps: Vec<BandPrep<'_>> = match &planes {
         Some(p) => vec![
-            BandPrep::new(&p.cmy, dpi, icc_cache, layer_set),
+            BandPrep::with_plane(&p.cmy, dpi, icc_cache, layer_set, true),
             BandPrep::new(&p.k, dpi, icc_cache, layer_set),
         ],
         None => vec![BandPrep::new(list, dpi, icc_cache, layer_set)],
@@ -12661,10 +12701,23 @@ struct BandPrep<'a> {
     needs_cmyk_buffer: bool,
     /// Images converted and prescaled once (instead of per band).
     preprocessed_images: Vec<CacheEntry<PreprocessedImage>>,
+    /// The list is a page's CMY pass ([`RenderContext::cmy_plane`]).
+    cmy_plane: bool,
 }
 
 impl<'a> BandPrep<'a> {
     fn new(list: &'a DisplayList, dpi: f64, icc_cache: &IccCache, layer_set: &LayerSet) -> Self {
+        Self::with_plane(list, dpi, icc_cache, layer_set, false)
+    }
+
+    /// [`BandPrep::new`] for a page's CMY pass when `cmy_plane` is set.
+    fn with_plane(
+        list: &'a DisplayList,
+        dpi: f64,
+        icc_cache: &IccCache,
+        layer_set: &LayerSet,
+        cmy_plane: bool,
+    ) -> Self {
         let bboxes = precompute_bboxes(list, dpi);
         let epochs = build_clip_epochs(list, &bboxes);
         Self {
@@ -12675,6 +12728,7 @@ impl<'a> BandPrep<'a> {
             clip_neighbours: ClipNeighbours::build(list),
             needs_cmyk_buffer: page_needs_cmyk_buffer(list),
             preprocessed_images: preprocess_images_for_bands(list, Some(icc_cache), layer_set),
+            cmy_plane,
         }
     }
 
@@ -12786,6 +12840,7 @@ impl<'a> BandPrep<'a> {
                     mesh_crowd: Some(&mesh_crowd),
                     enclosing_clip: None,
                     transfer_suppressed: false,
+                    cmy_plane: self.cmy_plane,
                 };
                 render_element(&mut band_pixmap, &mut band_state, &elements[i], &ctx);
             }
@@ -14216,6 +14271,7 @@ fn render_region_prepared_inner(
                 mesh_crowd: Some(&mesh_crowd),
                 enclosing_clip: None,
                 transfer_suppressed: false,
+                cmy_plane: false,
             };
             render_element(&mut pixmap, &mut state, &elements[i], &ctx);
         }
@@ -14401,6 +14457,7 @@ fn render_region_single_band_inner(
                 mesh_crowd: Some(&mesh_crowd),
                 enclosing_clip: None,
                 transfer_suppressed: false,
+                cmy_plane: false,
             };
             render_element(&mut pixmap, &mut state, &elements[i], &ctx);
         }
@@ -15704,6 +15761,7 @@ pub fn render_region_with_background(
                 mesh_crowd: Some(&mesh_crowd),
                 enclosing_clip: None,
                 transfer_suppressed: false,
+                cmy_plane: false,
             };
             render_element(&mut pixmap, &mut state, &elements[i], &ctx);
         }
@@ -21745,6 +21803,7 @@ mod tests {
             quality: image_filter_quality(through, params.interpolate),
             opacity: 1.0,
             blend_mode: stet_tiny_skia::BlendMode::SourceOver,
+            ..Default::default()
         };
         let image = stet_tiny_skia::PixmapRef::from_bytes(data, dw, dh).unwrap();
         surface.draw_pixmap(0, 0, image, &paint, through, None);

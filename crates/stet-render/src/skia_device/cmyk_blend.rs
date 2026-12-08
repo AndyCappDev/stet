@@ -21,10 +21,20 @@
 //!
 //! A soft mask's content keeps its real colours: its luminosity depends on
 //! colour, not on channels.
+//!
+//! Overprint (ISO 32000-1 §11.7.4) writes some plates and leaves the
+//! others. A paint that writes K and not C, M or Y is left out of the CMY
+//! pass, and one that writes none of K out of the K pass. One that writes
+//! some of C, M and Y keeps those plates in its `painted_channels` on the
+//! CMY pass, and the renderer draws it there with the rest masked off
+//! ([`RenderContext::write_mask`]): a channel left out keeps its ink while
+//! the paint composites alpha. A spot ink has no plate here, only its
+//! process alternate, so a page that paints a spot and overprints C, M or
+//! Y stays on the RGB path, which simulates spots.
 
 use super::*;
 use stet_graphics::device::{CMYK_ALL, CMYK_C, CMYK_K, CMYK_M, CMYK_Y};
-use stet_graphics::device::{ColorStop, IccColor, PatternFillParams};
+use stet_graphics::device::{ColorStop, IccColor, PatternFillParams, SpotColor, SpotColorSpace};
 use stet_graphics::display_list::{GroupColorSpace, GroupParams};
 use stet_graphics::icc::ProfileHash;
 
@@ -150,8 +160,19 @@ pub(super) fn split(list: &DisplayList, icc: &IccCache) -> Option<Planes> {
         icc,
         reverse: HashMap::new(),
         alternate: HashMap::new(),
+        spot: false,
+        cmy_overprint: false,
     };
     let (cmy, k) = s.list(list)?;
+    // A spot ink is on the passes only as its process alternate, so a
+    // paint that overprints C, M or Y would replace it where a press
+    // keeps it on its own plate.
+    if s.spot && s.cmy_overprint {
+        if std::env::var_os("STET_CMYK_BLEND_WHY").is_some() {
+            eprintln!("cmyk_blend: falls back at process overprint over a spot colour");
+        }
+        return None;
+    }
     Some(Planes { cmy, k })
 }
 
@@ -162,6 +183,10 @@ struct Splitter<'a> {
     /// An ICC-based CMYK alternate's ink → the output intent's, memoised
     /// per profile, intent and 8-bit ink for images.
     alternate: HashMap<(ProfileHash, u8, [u8; 4]), [u8; 4]>,
+    /// Something on the page paints a spot colorant.
+    spot: bool,
+    /// An overprinting paint writes C, M or Y.
+    cmy_overprint: bool,
 }
 
 /// A paint's colour in each pass.
@@ -299,10 +324,18 @@ impl Splitter<'_> {
         Some(pass_colors(self.ink(c, source)?))
     }
 
+    /// Record an overprinting paint that writes C, M or Y; see [`split`].
+    fn note_overprint(&mut self, overprint: bool, blend_mode: u8, passes: &Passes) {
+        if overprint && blend_mode == 0 && passes.cmy != 0 {
+            self.cmy_overprint = true;
+        }
+    }
+
     fn list(&mut self, list: &DisplayList) -> Option<(DisplayList, DisplayList)> {
         let mut cmy = DisplayList::new();
         let mut k = DisplayList::new();
         for e in list.elements() {
+            self.spot |= paints_spot(e);
             let Some((a, b)) = self.element(e) else {
                 if std::env::var_os("STET_CMYK_BLEND_WHY").is_some() {
                     eprintln!("cmyk_blend: falls back at {}", describe(e));
@@ -333,7 +366,7 @@ impl Splitter<'_> {
                 if params.transfer.has_functions() {
                     return None;
                 }
-                let (in_cmy, in_k) = overprint_passes(
+                let passes = overprint_passes(
                     params.overprint,
                     params.blend_mode,
                     params.painted_channels,
@@ -341,27 +374,31 @@ impl Splitter<'_> {
                     params.overprint_mode,
                     &params.color,
                 )?;
+                self.note_overprint(params.overprint, params.blend_mode, &passes);
                 let source = Source::of_icc(params.icc_color.as_ref(), params.rendering_intent);
                 let (cc, kc) = self.colors(&params.color, source)?;
-                let mk = |color: DeviceColor| E::Fill {
+                let mk = |color: DeviceColor, painted_channels: u8| E::Fill {
                     path: path.clone(),
                     params: FillParams {
                         color,
                         overprint: false,
-                        painted_channels: 0,
+                        painted_channels,
                         is_device_cmyk: false,
                         spot_color: None,
                         icc_color: None,
                         ..params.clone()
                     },
                 };
-                Some((in_cmy.then(|| mk(cc)), in_k.then(|| mk(kc))))
+                Some((
+                    (passes.cmy != 0).then(|| mk(cc, passes.cmy_painted())),
+                    passes.k.then(|| mk(kc, 0)),
+                ))
             }
             E::Stroke { path, params } => {
                 if params.transfer.has_functions() {
                     return None;
                 }
-                let (in_cmy, in_k) = overprint_passes(
+                let passes = overprint_passes(
                     params.overprint,
                     params.blend_mode,
                     params.painted_channels,
@@ -369,21 +406,25 @@ impl Splitter<'_> {
                     params.overprint_mode,
                     &params.color,
                 )?;
+                self.note_overprint(params.overprint, params.blend_mode, &passes);
                 let source = Source::of_icc(params.icc_color.as_ref(), params.rendering_intent);
                 let (cc, kc) = self.colors(&params.color, source)?;
-                let mk = |color: DeviceColor| E::Stroke {
+                let mk = |color: DeviceColor, painted_channels: u8| E::Stroke {
                     path: path.clone(),
                     params: StrokeParams {
                         color,
                         overprint: false,
-                        painted_channels: 0,
+                        painted_channels,
                         is_device_cmyk: false,
                         spot_color: None,
                         icc_color: None,
                         ..params.clone()
                     },
                 };
-                Some((in_cmy.then(|| mk(cc)), in_k.then(|| mk(kc))))
+                Some((
+                    (passes.cmy != 0).then(|| mk(cc, passes.cmy_painted())),
+                    passes.k.then(|| mk(kc, 0)),
+                ))
             }
             E::Image {
                 sample_data,
@@ -635,7 +676,7 @@ impl Splitter<'_> {
             color, polarity, ..
         } = &params.color_space
         {
-            let (in_cmy, in_k) = overprint_passes(
+            let passes = overprint_passes(
                 params.overprint,
                 params.blend_mode,
                 params.painted_channels,
@@ -643,8 +684,9 @@ impl Splitter<'_> {
                 params.overprint_mode,
                 color,
             )?;
+            self.note_overprint(params.overprint, params.blend_mode, &passes);
             let (cc, kc) = self.colors(color, None)?;
-            let mk = |color: DeviceColor| E::Image {
+            let mk = |color: DeviceColor, painted_channels: u8| E::Image {
                 sample_data: Arc::clone(sample_data),
                 params: ImageParams {
                     color_space: ImageColorSpace::Mask {
@@ -653,11 +695,14 @@ impl Splitter<'_> {
                         spot_color: None,
                     },
                     overprint: false,
-                    painted_channels: 0,
+                    painted_channels,
                     ..params.clone()
                 },
             };
-            return Some((in_cmy.then(|| mk(cc)), in_k.then(|| mk(kc))));
+            return Some((
+                (passes.cmy != 0).then(|| mk(cc, passes.cmy_painted())),
+                passes.k.then(|| mk(kc, 0)),
+            ));
         }
         if params.overprint || params.bits_per_component != 8 {
             return None;
@@ -780,9 +825,24 @@ impl Splitter<'_> {
     }
 }
 
-/// Which passes an overprinting paint is drawn in, from the plates it
-/// paints: `None` when its painted set splits C, M and Y, which two passes
-/// can't represent.
+/// Where an overprinting paint is drawn, from the plates it paints:
+/// `cmy`, the C, M and Y plates it writes in the CMY pass (none: it is
+/// left out of that pass), and `k`, whether it is drawn in the K pass.
+/// `None` for what the passes can't represent yet.
+struct Passes {
+    cmy: u8,
+    k: bool,
+}
+
+impl Passes {
+    /// The `painted_channels` a paint carries in the CMY pass: the plates
+    /// it writes when they are some of C, M and Y, which the renderer
+    /// makes its write mask there; none when it writes all three.
+    fn cmy_painted(&self) -> u8 {
+        if self.cmy == CMYK_CMY { 0 } else { self.cmy }
+    }
+}
+
 fn overprint_passes(
     overprint: bool,
     blend_mode: u8,
@@ -790,10 +850,13 @@ fn overprint_passes(
     is_device_cmyk: bool,
     overprint_mode: i32,
     color: &DeviceColor,
-) -> Option<(bool, bool)> {
+) -> Option<Passes> {
     // Overprint is simulated only under Normal, as on the RGB path.
     if !overprint || blend_mode != 0 {
-        return Some((true, true));
+        return Some(Passes {
+            cmy: CMYK_CMY,
+            k: true,
+        });
     }
     let set = if is_device_cmyk {
         let named = if painted_channels != 0 {
@@ -822,11 +885,60 @@ fn overprint_passes(
     } else {
         CMYK_ALL
     };
-    let cmy = set & CMYK_CMY;
-    if cmy != 0 && cmy != CMYK_CMY {
-        return None;
+    Some(Passes {
+        cmy: set & CMYK_CMY,
+        k: set & CMYK_K != 0,
+    })
+}
+
+/// Whether a colorant is a spot ink: not a process plate, `All` or `None`.
+fn is_spot(name: &[u8]) -> bool {
+    !matches!(
+        name,
+        b"Cyan" | b"Magenta" | b"Yellow" | b"Black" | b"All" | b"None"
+    )
+}
+
+fn spot_color_is_spot(spot: Option<&SpotColor>) -> bool {
+    match spot.map(|s| &s.color_space) {
+        Some(SpotColorSpace::Separation { name, .. }) => is_spot(name),
+        Some(SpotColorSpace::DeviceN { names, .. }) => names.iter().any(|n| is_spot(n)),
+        _ => false,
     }
-    Some((cmy != 0, set & CMYK_K != 0))
+}
+
+fn image_space_is_spot(cs: &ImageColorSpace) -> bool {
+    match cs {
+        ImageColorSpace::Separation { name, .. } => is_spot(name),
+        ImageColorSpace::DeviceN { names, .. } => names.iter().any(|n| is_spot(n)),
+        ImageColorSpace::Indexed { base, .. } => image_space_is_spot(base),
+        ImageColorSpace::Mask { spot_color, .. } => spot_color_is_spot(spot_color.as_ref()),
+        _ => false,
+    }
+}
+
+fn shading_space_is_spot(cs: &ShadingColorSpace) -> bool {
+    match cs {
+        ShadingColorSpace::Separation { name, .. } => is_spot(name),
+        ShadingColorSpace::DeviceN { names, .. } => names.iter().any(|n| is_spot(n)),
+        _ => false,
+    }
+}
+
+/// Whether an element itself paints a spot colorant; a container's
+/// content is visited as a list of its own.
+fn paints_spot(e: &DisplayElement) -> bool {
+    use DisplayElement as E;
+    match e {
+        E::Fill { params, .. } => spot_color_is_spot(params.spot_color.as_ref()),
+        E::Stroke { params, .. } => spot_color_is_spot(params.spot_color.as_ref()),
+        E::Image { params, .. } => image_space_is_spot(&params.color_space),
+        E::AxialShading { params } => shading_space_is_spot(&params.color_space),
+        E::RadialShading { params } => shading_space_is_spot(&params.color_space),
+        E::MeshShading { params } => shading_space_is_spot(&params.color_space),
+        E::PatchShading { params } => shading_space_is_spot(&params.color_space),
+        _ => false,
+    }
 }
 
 /// Merge the two passes' premultiplied pixels into `out` (RGBA, as
@@ -946,5 +1058,143 @@ fn describe(e: &DisplayElement) -> String {
         E::OcgGroup { .. } => "OcgGroup (inner)".into(),
         E::PatternFill { .. } => "PatternFill (inner)".into(),
         _ => "other".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stet_graphics::device::TintLookupTable;
+
+    const SIZE: u32 = 20;
+
+    fn square() -> PsPath {
+        let mut path = PsPath::new();
+        let s = SIZE as f64;
+        path.segments.push(PathSegment::MoveTo(0.0, 0.0));
+        path.segments.push(PathSegment::LineTo(s, 0.0));
+        path.segments.push(PathSegment::LineTo(s, s));
+        path.segments.push(PathSegment::LineTo(0.0, s));
+        path.segments.push(PathSegment::ClosePath);
+        path
+    }
+
+    /// A DeviceCMYK fill of the whole page.
+    fn cmyk(c: f64, m: f64, y: f64, k: f64, overprint: bool, opm: i32) -> DisplayElement {
+        DisplayElement::Fill {
+            path: square(),
+            params: FillParams {
+                color: DeviceColor::from_cmyk(c, m, y, k),
+                is_device_cmyk: true,
+                painted_channels: CMYK_ALL,
+                overprint,
+                overprint_mode: opm,
+                opm_paired: true,
+                ..FillParams::default()
+            },
+        }
+    }
+
+    /// A fill of the whole page in the spot colour `GWG Green`, whose
+    /// alternate is `.5 0 1 0`.
+    fn spot() -> DisplayElement {
+        let tint_table = Arc::new(TintLookupTable {
+            num_inputs: 1,
+            num_outputs: 4,
+            samples_per_dim: 2,
+            data: vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 1.0, 0.0],
+        });
+        let mut color = DeviceColor::from_cmyk(0.5, 0.0, 1.0, 0.0);
+        color.process_cmyk = Some((0.0, 0.0, 0.0, 0.0));
+        DisplayElement::Fill {
+            path: square(),
+            params: FillParams {
+                color,
+                spot_color: Some(SpotColor {
+                    tint_values: vec![1.0],
+                    color_space: SpotColorSpace::Separation {
+                        name: b"GWG Green".to_vec(),
+                        alt: stet_graphics::device::SimpleColorSpace::DeviceCMYK,
+                        tint_table,
+                    },
+                }),
+                ..FillParams::default()
+            },
+        }
+    }
+
+    fn list(elements: Vec<DisplayElement>) -> DisplayList {
+        let mut list = DisplayList::new();
+        for e in elements {
+            list.push(e);
+        }
+        list
+    }
+
+    /// The C, M and Y ink at the middle of a pass rendered as the CMY pass
+    /// (`cmy_plane`) or as an ordinary list.
+    fn cmy_ink(pass: &DisplayList, icc: &IccCache, cmy_plane: bool) -> [u8; 3] {
+        let layers = LayerSet::new();
+        let prep = BandPrep::with_plane(pass, 72.0, icc, &layers, cmy_plane);
+        let pixmap = prep.render_band(SIZE, SIZE, SIZE, 0, 72.0, Some(icc), false, &layers);
+        let i = ((SIZE / 2) * SIZE + SIZE / 2) as usize * 4;
+        let p = &pixmap.data()[i..i + 4];
+        [p[3] - p[0], p[3] - p[1], p[3] - p[2]]
+    }
+
+    /// OPM 1 leaves a zero component's plate alone: `0 .5 0 0 k` over
+    /// cyan writes magenta and keeps the cyan, which the CMY pass does
+    /// through the paint's write mask.
+    #[test]
+    fn an_overprint_writes_only_its_plates() {
+        let icc = IccCache::new();
+        let page = list(vec![
+            cmyk(0.8, 0.0, 0.0, 0.0, false, 0),
+            cmyk(0.0, 0.5, 0.0, 0.0, true, 1),
+        ]);
+        let planes = split(&page, &icc).expect("the page splits");
+        let [_, DisplayElement::Fill { params, .. }] = planes.cmy.elements() else {
+            panic!("both fills are in the CMY pass");
+        };
+        assert_eq!(params.painted_channels, CMYK_M);
+        assert_eq!(planes.k.elements().len(), 1, "the magenta paints no K");
+
+        let [c, m, y] = cmy_ink(&planes.cmy, &icc, true);
+        assert!(c.abs_diff(204) <= 1, "cyan kept: {c}");
+        assert!(m.abs_diff(128) <= 1, "magenta painted: {m}");
+        assert_eq!(y, 0);
+
+        // Outside the CMY pass the plates mean nothing, and every channel
+        // is written.
+        let [c, ..] = cmy_ink(&planes.cmy, &icc, false);
+        assert_eq!(c, 0, "an ordinary list writes the cyan channel");
+    }
+
+    /// A paint that writes all of C, M and Y needs no mask.
+    #[test]
+    fn a_paint_writing_every_plate_carries_no_mask() {
+        let icc = IccCache::new();
+        let page = list(vec![
+            cmyk(0.8, 0.0, 0.0, 0.0, false, 0),
+            cmyk(0.1, 0.5, 0.2, 0.0, true, 1),
+        ]);
+        let planes = split(&page, &icc).expect("the page splits");
+        let [_, DisplayElement::Fill { params, .. }] = planes.cmy.elements() else {
+            panic!("both fills are in the CMY pass");
+        };
+        assert_eq!(params.painted_channels, 0);
+    }
+
+    /// The passes hold a spot ink only as its alternate, so a paint that
+    /// overprints C, M or Y on the same page would replace ink a press
+    /// keeps on its own plate. Such a page stays on the RGB path; a
+    /// K-only overprint leaves the spot's C, M and Y alone and splits.
+    #[test]
+    fn a_spot_under_a_process_overprint_keeps_the_page_whole() {
+        let icc = IccCache::new();
+        let over_cmy = list(vec![spot(), cmyk(0.0, 0.0, 0.0, 0.5, true, 0)]);
+        assert!(split(&over_cmy, &icc).is_none());
+        let over_k = list(vec![spot(), cmyk(0.0, 0.0, 0.0, 0.5, true, 1)]);
+        assert!(split(&over_k, &icc).is_some());
     }
 }

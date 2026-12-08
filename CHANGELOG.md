@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`stet-tiny-skia` paints can leave colour channels unwritten.**
+  `Paint` and `PixmapPaint` have a `write_mask` of red, green and blue;
+  a channel left out stays the same distance below alpha as it was, so
+  when channels hold ink as their complement it keeps the ink already
+  there, while the paint still adds its coverage. This holds under
+  every blend mode and with anti-aliasing. The default writes all three, so drawing is unchanged.
+  Code that builds either struct field by field needs the new field or
+  `..Default::default()`.
+
 ### Fixed
 
 - **Japanese text in Adobe Illustrator EPS files is drawn.** Illustrator

@@ -132,6 +132,7 @@ pub const STAGES: &[StageFn; super::STAGES_COUNT] = &[
     null_fn, // XYTo2PtConicalGreater
     null_fn, // Mask2PtConicalDegenerates
     null_fn, // ApplyVectorMask
+    channel_mask,
 ];
 
 pub fn fn_ptr(f: StageFn) -> *const () {
@@ -438,6 +439,23 @@ fn lerp_1_float(p: &mut Pipeline) {
     p.g = lerp(p.dg, p.g, c);
     p.b = lerp(p.db, p.b, c);
     p.a = lerp(p.da, p.a, c);
+
+    p.next_stage();
+}
+
+/// See `highp::channel_mask`.
+fn channel_mask(p: &mut Pipeline) {
+    let added = p.a.max(&p.da) - p.da;
+    let [r, g, b] = p.ctx.write_mask;
+    if !r {
+        p.r = (p.dr + added).min(&p.a);
+    }
+    if !g {
+        p.g = (p.dg + added).min(&p.a);
+    }
+    if !b {
+        p.b = (p.db + added).min(&p.a);
+    }
 
     p.next_stage();
 }

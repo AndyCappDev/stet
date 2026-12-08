@@ -130,9 +130,10 @@ pub enum Stage {
     XYTo2PtConicalGreater,
     Mask2PtConicalDegenerates,
     ApplyVectorMask,
+    ChannelMask,
 }
 
-pub const STAGES_COUNT: usize = Stage::ApplyVectorMask as usize + 1;
+pub const STAGES_COUNT: usize = Stage::ChannelMask as usize + 1;
 
 impl<'a> PixmapRef<'a> {
     #[inline(always)]
@@ -243,6 +244,8 @@ pub struct Context {
     pub limit_x: TileCtx,
     pub limit_y: TileCtx,
     pub transform: Transform,
+    /// The colour channels a paint writes, for `ChannelMask`.
+    pub write_mask: [bool; 3],
 }
 
 #[derive(Copy, Clone, Default, Debug)]

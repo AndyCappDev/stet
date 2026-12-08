@@ -54,15 +54,29 @@ impl<'a, 'b: 'a> RasterPipelineBlitter<'a, 'b> {
             _ => {}
         }
 
+        // A channel the paint doesn't write is computed from the
+        // destination, which every shortcut below skips loading.
+        let masked = paint.write_mask != [true; 3];
+        let push_mask = |p: &mut RasterPipelineBuilder| {
+            if masked {
+                p.ctx.write_mask = paint.write_mask;
+                p.push(pipeline::Stage::ChannelMask);
+            }
+        };
+
         // We can strength-reduce SourceOver into Source when opaque.
         let mut blend_mode = paint.blend_mode;
-        if paint.shader.is_opaque() && blend_mode == BlendMode::SourceOver && mask.is_none() {
+        if paint.shader.is_opaque()
+            && blend_mode == BlendMode::SourceOver
+            && mask.is_none()
+            && !masked
+        {
             blend_mode = BlendMode::Source;
         }
 
         // When we're drawing a constant color in Source mode, we can sometimes just memset.
         let mut memset2d_color = None;
-        if paint.is_solid_color() && blend_mode == BlendMode::Source && mask.is_none() {
+        if paint.is_solid_color() && blend_mode == BlendMode::Source && mask.is_none() && !masked {
             // Unlike Skia, our shader cannot be constant.
             // Therefore there is no need to run a raster pipeline to get shader's color.
             if let Shader::SolidColor(ref color) = paint.shader {
@@ -71,7 +85,7 @@ impl<'a, 'b: 'a> RasterPipelineBlitter<'a, 'b> {
         };
 
         // Clear is just a transparent color memset.
-        if blend_mode == BlendMode::Clear && !paint.anti_alias && mask.is_none() {
+        if blend_mode == BlendMode::Clear && !paint.anti_alias && mask.is_none() && !masked {
             blend_mode = BlendMode::Source;
             memset2d_color = Some(PremultipliedColorU8::TRANSPARENT);
         }
@@ -93,11 +107,13 @@ impl<'a, 'b: 'a> RasterPipelineBlitter<'a, 'b> {
                 if let Some(blend_stage) = blend_mode.to_stage() {
                     p.push(blend_stage);
                 }
+                push_mask(&mut p);
             } else {
                 p.push(pipeline::Stage::LoadDestination);
                 if let Some(blend_stage) = blend_mode.to_stage() {
                     p.push(blend_stage);
                 }
+                push_mask(&mut p);
 
                 p.push(pipeline::Stage::Lerp1Float);
             }
@@ -118,15 +134,16 @@ impl<'a, 'b: 'a> RasterPipelineBlitter<'a, 'b> {
                 p.push(pipeline::Stage::MaskU8);
             }
 
-            if blend_mode == BlendMode::SourceOver && mask.is_none() {
+            if blend_mode == BlendMode::SourceOver && mask.is_none() && !masked {
                 // TODO: ignore when dither_rate is non-zero
                 p.push(pipeline::Stage::SourceOverRgba);
             } else {
-                if blend_mode != BlendMode::Source {
+                if blend_mode != BlendMode::Source || masked {
                     p.push(pipeline::Stage::LoadDestination);
                     if let Some(blend_stage) = blend_mode.to_stage() {
                         p.push(blend_stage);
                     }
+                    push_mask(&mut p);
                 }
 
                 p.push(pipeline::Stage::Store);
@@ -152,11 +169,13 @@ impl<'a, 'b: 'a> RasterPipelineBlitter<'a, 'b> {
                 if let Some(blend_stage) = blend_mode.to_stage() {
                     p.push(blend_stage);
                 }
+                push_mask(&mut p);
             } else {
                 p.push(pipeline::Stage::LoadDestination);
                 if let Some(blend_stage) = blend_mode.to_stage() {
                     p.push(blend_stage);
                 }
+                push_mask(&mut p);
 
                 p.push(pipeline::Stage::LerpU8);
             }

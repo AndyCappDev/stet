@@ -195,6 +195,7 @@ fn draw_pixmap_through_pipeline(
         blend_mode: BlendMode::SourceOver,
         anti_alias: false,
         force_hq_pipeline: false,
+        write_mask: [true; 3],
     };
     onto.fill_rect(rect, &paint, Transform::identity(), mask);
 }
@@ -262,6 +263,7 @@ fn draw_pixmap_matches_the_pipeline_row_by_row() {
                     opacity,
                     blend_mode: BlendMode::SourceOver,
                     quality: FilterQuality::Nearest,
+                    write_mask: [true; 3],
                 };
                 got.draw_pixmap(x, y, source.as_ref(), &paint, Transform::identity(), mask);
                 draw_pixmap_through_pipeline(&mut want, x, y, source.as_ref(), opacity, mask);
@@ -316,6 +318,7 @@ fn draw_pixmap_blends_as_the_pipeline_does_at_every_alpha() {
                     opacity,
                     blend_mode: BlendMode::SourceOver,
                     quality: FilterQuality::Nearest,
+                    write_mask: [true; 3],
                 };
                 got.draw_pixmap(0, 0, source.as_ref(), &paint, Transform::identity(), mask);
                 draw_pixmap_through_pipeline(&mut want, 0, 0, source.as_ref(), opacity, mask);

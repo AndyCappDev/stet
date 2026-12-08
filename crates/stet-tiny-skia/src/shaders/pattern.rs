@@ -46,6 +46,12 @@ pub struct PixmapPaint {
     ///
     /// Default: Nearest
     pub quality: FilterQuality,
+
+    /// Which of red, green and blue the pixmap writes; see
+    /// [`Paint::write_mask`](crate::Paint::write_mask).
+    ///
+    /// Default: all three
+    pub write_mask: [bool; 3],
 }
 
 impl Default for PixmapPaint {
@@ -54,6 +60,7 @@ impl Default for PixmapPaint {
             opacity: 1.0,
             blend_mode: BlendMode::default(),
             quality: FilterQuality::Nearest,
+            write_mask: [true; 3],
         }
     }
 }

@@ -63,6 +63,19 @@ pub struct Paint<'a> {
     ///
     /// Default: false
     pub force_hq_pipeline: bool,
+
+    /// Which of red, green and blue the paint writes.
+    ///
+    /// A channel left out keeps its distance from the top of the pixel's
+    /// alpha: it becomes `d + (a − da)`, where `a` is the alpha the paint
+    /// leaves and `da` the alpha it found. Alpha is always written.
+    ///
+    /// That is overprint for channels that hold the complement of an ink:
+    /// the ink is `alpha − channel`, so a channel left out keeps the ink
+    /// it had while the paint composites alpha.
+    ///
+    /// Default: all three
+    pub write_mask: [bool; 3],
 }
 
 impl Default for Paint<'_> {
@@ -72,6 +85,7 @@ impl Default for Paint<'_> {
             blend_mode: BlendMode::default(),
             anti_alias: true,
             force_hq_pipeline: false,
+            write_mask: [true; 3],
         }
     }
 }
@@ -487,6 +501,7 @@ impl PixmapMut<'_> {
         let sprite = x >= 0
             && y >= 0
             && paint.blend_mode == BlendMode::SourceOver
+            && paint.write_mask == [true; 3]
             && paint.quality == FilterQuality::Nearest
             && transform.is_identity()
             && !DrawTiler::required(self.width(), self.height())
@@ -503,6 +518,7 @@ impl PixmapMut<'_> {
             blend_mode: paint.blend_mode,
             anti_alias: false,        // Skia doesn't use it too.
             force_hq_pipeline: false, // Pattern will use hq anyway.
+            write_mask: paint.write_mask,
         };
 
         if sprite {
