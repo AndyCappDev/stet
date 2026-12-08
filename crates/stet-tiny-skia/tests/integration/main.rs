@@ -1,3 +1,4 @@
+mod blend_ranges;
 #[rustfmt::skip] mod mask;
 #[rustfmt::skip] mod dash;
 #[rustfmt::skip] mod fill;

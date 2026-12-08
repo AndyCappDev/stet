@@ -2869,7 +2869,11 @@ fn composite_non_isolated_extracted(
             let r = src_data[off + c] as i32;
             let b = backdrop[off + c] as i32;
             let raw = r - (b * inv_alpha + 127) / 255;
-            contrib_data[off + c] = raw.clamp(0, 255) as u8;
+            // Premultiplied, so no channel exceeds the alpha; `R` and `B`
+            // round apart, and a colour a level above its alpha is one the
+            // blend stages read as out of range (Color Dodge took one as a
+            // source past white and painted black).
+            contrib_data[off + c] = raw.clamp(0, alpha_g as i32) as u8;
         }
         contrib_data[off + 3] = alpha_g;
     }
@@ -15229,9 +15233,7 @@ pub fn render_to_rgba_with_background(
     // Register any ICC profiles from shadings in the display list
     // (the caller's cache only has image profiles)
     register_shading_icc_profiles(list, &mut icc_cache);
-    if list.page_group_color_space() == stet_graphics::display_list::GroupColorSpace::DeviceCMYK {
-        icc_cache.prepare_reverse_cmyk();
-    }
+    cmyk_blend::prepare_cache(list, &mut icc_cache);
 
     let mut sink = MemorySink {
         data: Vec::new(),

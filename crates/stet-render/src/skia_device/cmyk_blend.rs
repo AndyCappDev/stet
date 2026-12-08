@@ -24,8 +24,9 @@
 
 use super::*;
 use stet_graphics::device::{CMYK_ALL, CMYK_C, CMYK_K, CMYK_M, CMYK_Y};
-use stet_graphics::device::{ColorStop, PatternFillParams};
+use stet_graphics::device::{ColorStop, IccColor, PatternFillParams};
 use stet_graphics::display_list::{GroupColorSpace, GroupParams};
+use stet_graphics::icc::ProfileHash;
 
 const CMYK_CMY: u8 = CMYK_C | CMYK_M | CMYK_Y;
 
@@ -36,6 +37,86 @@ pub(super) fn takes_cmyk_path(list: &DisplayList) -> bool {
     std::env::var_os("STET_CMYK_BLEND").is_some()
         && list.page_group_color_space() == GroupColorSpace::DeviceCMYK
         && has_transparency(list)
+}
+
+/// Make `cache` ready for [`split`] on a page that [`takes_cmyk_path`]:
+/// the sRGB → CMYK reverse transform for plain RGB paints, and every
+/// ICC profile a paint, an image or a shading names, so each converts
+/// through its profile into the output intent's CMYK. A renderer's
+/// cache otherwise holds only the image and shading profiles it draws
+/// with, and none inside a pattern tile; an ICC-based colour reaches it
+/// already converted to RGB, with its source kept beside.
+pub(super) fn prepare_cache(list: &DisplayList, cache: &mut IccCache) {
+    if !takes_cmyk_path(list) {
+        return;
+    }
+    cache.prepare_reverse_cmyk();
+    register_profiles(list, cache);
+}
+
+fn register_profiles(list: &DisplayList, cache: &mut IccCache) {
+    use DisplayElement as E;
+    fn register(cache: &mut IccCache, n: u32, hash: &ProfileHash, data: &[u8]) {
+        if !cache.has_profile(hash) {
+            cache.register_profile_with_n(data, Some(n));
+        }
+    }
+    for e in list.elements() {
+        let icc = match e {
+            E::Fill { params, .. } => params.icc_color.as_ref(),
+            E::Stroke { params, .. } => params.icc_color.as_ref(),
+            _ => None,
+        };
+        if let Some(c) = icc {
+            let cs = &c.color_space;
+            register(cache, cs.n, &cs.profile_hash, &cs.profile_data);
+        }
+        let shading = match e {
+            E::AxialShading { params } => Some(&params.color_space),
+            E::RadialShading { params } => Some(&params.color_space),
+            E::MeshShading { params } => Some(&params.color_space),
+            E::PatchShading { params } => Some(&params.color_space),
+            _ => None,
+        };
+        if let Some(ShadingColorSpace::ICCBased {
+            n,
+            profile_hash,
+            profile_data,
+        }) = shading
+        {
+            register(cache, *n, profile_hash, profile_data);
+        }
+        if let E::Image { params, .. } = e {
+            let mut cs = &params.color_space;
+            loop {
+                match cs {
+                    ImageColorSpace::ICCBased {
+                        n,
+                        profile_hash,
+                        profile_data,
+                    } => {
+                        register(cache, *n, profile_hash, profile_data);
+                        break;
+                    }
+                    ImageColorSpace::Indexed { base, .. } => cs = base,
+                    ImageColorSpace::Separation { alt_space, .. }
+                    | ImageColorSpace::DeviceN { alt_space, .. } => cs = alt_space,
+                    _ => break,
+                }
+            }
+        }
+        match e {
+            E::Group { elements, .. } | E::OcgGroup { elements, .. } => {
+                register_profiles(elements, cache)
+            }
+            E::SoftMasked { content, mask, .. } => {
+                register_profiles(content, cache);
+                register_profiles(mask, cache);
+            }
+            E::PatternFill { params } => register_profiles(&params.tile, cache),
+            _ => {}
+        }
+    }
 }
 
 fn has_transparency(list: &DisplayList) -> bool {
@@ -68,6 +149,7 @@ pub(super) fn split(list: &DisplayList, icc: &IccCache) -> Option<Planes> {
     let mut s = Splitter {
         icc,
         reverse: HashMap::new(),
+        alternate: HashMap::new(),
     };
     let (cmy, k) = s.list(list)?;
     Some(Planes { cmy, k })
@@ -77,6 +159,9 @@ struct Splitter<'a> {
     icc: &'a IccCache,
     /// sRGB → CMYK, memoised per 8-bit colour for images.
     reverse: HashMap<[u8; 3], [u8; 4]>,
+    /// An ICC-based CMYK alternate's ink → the output intent's, memoised
+    /// per profile, intent and 8-bit ink for images.
+    alternate: HashMap<(ProfileHash, u8, [u8; 4]), [u8; 4]>,
 }
 
 /// A paint's colour in each pass.
@@ -92,11 +177,65 @@ fn is_gray(c: &DeviceColor) -> bool {
     c.native_cmyk.is_none() && c.r == c.g && c.g == c.b
 }
 
+/// A colour as its ICC-based source states it, when it has one.
+#[derive(Clone, Copy)]
+struct Source<'a> {
+    hash: &'a ProfileHash,
+    n: u32,
+    components: &'a [f64],
+    /// Rendering intent, encoded as the param structs encode it.
+    intent: u8,
+}
+
+impl<'a> Source<'a> {
+    fn of_icc(icc: Option<&'a IccColor>, intent: u8) -> Option<Self> {
+        icc.map(|c| Source {
+            hash: &c.color_space.profile_hash,
+            n: c.color_space.n,
+            components: &c.components,
+            intent,
+        })
+    }
+
+    fn of_shading(cs: &'a ShadingColorSpace, components: &'a [f64], intent: u8) -> Option<Self> {
+        match cs {
+            ShadingColorSpace::ICCBased {
+                n, profile_hash, ..
+            } if components.len() == *n as usize => Some(Source {
+                hash: profile_hash,
+                n: *n,
+                components,
+                intent,
+            }),
+            _ => None,
+        }
+    }
+}
+
 impl Splitter<'_> {
     /// A paint's ink in the blending space, as Ghostscript converts it:
-    /// CMYK paints keep their ink, DeviceGray goes to K alone, and other
-    /// colours convert through the profile.
-    fn cmyk_of(&self, c: &DeviceColor) -> Option<[f64; 4]> {
+    /// an ICC-based colour through its profile into the output intent's
+    /// CMYK, other CMYK paints keeping their ink, DeviceGray to K alone,
+    /// and other colours through the profile.
+    fn ink(&self, c: &DeviceColor, source: Option<Source<'_>>) -> Option<[f64; 4]> {
+        // An ICCBased RGB colour's `native_cmyk` is already the output
+        // intent's ink; an ICCBased CMYK or Gray one's is not.
+        if let Some(src) = source
+            && src.n != 3
+            && self.icc.proofing_enabled()
+        {
+            if src.n == 4 && self.icc.default_cmyk_hash() == Some(src.hash) {
+                let v = |i: usize| src.components.get(i).copied().unwrap_or(0.0);
+                return Some([v(0), v(1), v(2), v(3)]);
+            }
+            let intent = stet_graphics::icc::intent_from_byte(src.intent);
+            if let Some(ink) = self
+                .icc
+                .convert_to_oi_cmyk(src.hash, src.components, intent)
+            {
+                return Some(ink);
+            }
+        }
         if let Some((c, m, y, k)) = c.native_cmyk {
             return Some([c, m, y, k]);
         }
@@ -106,8 +245,58 @@ impl Splitter<'_> {
         self.icc.convert_rgb_to_cmyk_readonly(c.r, c.g, c.b)
     }
 
-    fn colors(&self, c: &DeviceColor) -> Option<(DeviceColor, DeviceColor)> {
-        Some(pass_colors(self.cmyk_of(c)?))
+    /// `count` samples of `comps` 8-bit components each, in the ICC
+    /// profile `hash`, as output-intent CMYK ink, 4 bytes each: the
+    /// samples themselves when the profile is the output intent's.
+    fn to_oi<'s>(
+        &self,
+        hash: &ProfileHash,
+        comps: u32,
+        samples: &'s [u8],
+        count: usize,
+        intent: u8,
+    ) -> Option<std::borrow::Cow<'s, [u8]>> {
+        if comps == 4 && self.icc.default_cmyk_hash() == Some(hash) {
+            return samples
+                .get(..count.checked_mul(4)?)
+                .map(std::borrow::Cow::Borrowed);
+        }
+        if !self.icc.proofing_enabled() {
+            return None;
+        }
+        self.icc
+            .convert_image_to_oi_cmyk(
+                hash,
+                samples,
+                count,
+                stet_graphics::icc::intent_from_byte(intent),
+            )
+            .map(std::borrow::Cow::Owned)
+    }
+
+    /// An 8-bit ink in the ICC-based CMYK profile `hash` as the output
+    /// intent's.
+    fn alternate_ink(&mut self, hash: &ProfileHash, intent: u8, ink: [u8; 4]) -> Option<[u8; 4]> {
+        if let Some(v) = self.alternate.get(&(*hash, intent, ink)) {
+            return Some(*v);
+        }
+        let v = self.icc.convert_image_to_oi_cmyk(
+            hash,
+            &ink,
+            1,
+            stet_graphics::icc::intent_from_byte(intent),
+        )?;
+        let v = [v[0], v[1], v[2], v[3]];
+        self.alternate.insert((*hash, intent, ink), v);
+        Some(v)
+    }
+
+    fn colors(
+        &self,
+        c: &DeviceColor,
+        source: Option<Source<'_>>,
+    ) -> Option<(DeviceColor, DeviceColor)> {
+        Some(pass_colors(self.ink(c, source)?))
     }
 
     fn list(&mut self, list: &DisplayList) -> Option<(DisplayList, DisplayList)> {
@@ -152,7 +341,8 @@ impl Splitter<'_> {
                     params.overprint_mode,
                     &params.color,
                 )?;
-                let (cc, kc) = self.colors(&params.color)?;
+                let source = Source::of_icc(params.icc_color.as_ref(), params.rendering_intent);
+                let (cc, kc) = self.colors(&params.color, source)?;
                 let mk = |color: DeviceColor| E::Fill {
                     path: path.clone(),
                     params: FillParams {
@@ -179,7 +369,8 @@ impl Splitter<'_> {
                     params.overprint_mode,
                     &params.color,
                 )?;
-                let (cc, kc) = self.colors(&params.color)?;
+                let source = Source::of_icc(params.icc_color.as_ref(), params.rendering_intent);
+                let (cc, kc) = self.colors(&params.color, source)?;
                 let mk = |color: DeviceColor| E::Stroke {
                     path: path.clone(),
                     params: StrokeParams {
@@ -202,7 +393,11 @@ impl Splitter<'_> {
                 if params.overprint || params.transfer.has_functions() {
                     return None;
                 }
-                let (a, b) = self.stops(&params.color_stops)?;
+                let (a, b) = self.stops(
+                    &params.color_stops,
+                    &params.color_space,
+                    params.rendering_intent,
+                )?;
                 let mk = |stops| E::AxialShading {
                     params: AxialShadingParams {
                         color_stops: stops,
@@ -217,7 +412,11 @@ impl Splitter<'_> {
                 if params.overprint || params.transfer.has_functions() {
                     return None;
                 }
-                let (a, b) = self.stops(&params.color_stops)?;
+                let (a, b) = self.stops(
+                    &params.color_stops,
+                    &params.color_space,
+                    params.rendering_intent,
+                )?;
                 let mk = |stops| E::RadialShading {
                     params: RadialShadingParams {
                         color_stops: stops,
@@ -238,7 +437,12 @@ impl Splitter<'_> {
                 b.color_space = ShadingColorSpace::DeviceRGB;
                 for (i, t) in params.triangles.iter().enumerate() {
                     for (j, v) in [&t.v0, &t.v1, &t.v2].into_iter().enumerate() {
-                        let (cc, kc) = self.colors(&v.color)?;
+                        let source = Source::of_shading(
+                            &params.color_space,
+                            &v.raw_components,
+                            params.rendering_intent,
+                        );
+                        let (cc, kc) = self.colors(&v.color, source)?;
                         let at = |p: &mut MeshShadingParams, c: DeviceColor| {
                             let t = &mut p.triangles[i];
                             let v = match j {
@@ -253,7 +457,12 @@ impl Splitter<'_> {
                     }
                 }
                 if let Some(lut) = &params.color_lut {
-                    let (la, lb) = self.lut(lut)?;
+                    let (la, lb) = self.lut(
+                        lut,
+                        params.color_lut_components.as_deref().map(|v| &v[..]),
+                        &params.color_space,
+                        params.rendering_intent,
+                    )?;
                     a.color_lut = Some(la);
                     b.color_lut = Some(lb);
                 }
@@ -272,13 +481,23 @@ impl Splitter<'_> {
                 b.color_space = ShadingColorSpace::DeviceRGB;
                 for (i, p) in params.patches.iter().enumerate() {
                     for (j, c) in p.colors.iter().enumerate() {
-                        let (cc, kc) = self.colors(c)?;
+                        let source = Source::of_shading(
+                            &params.color_space,
+                            &p.raw_colors[j],
+                            params.rendering_intent,
+                        );
+                        let (cc, kc) = self.colors(c, source)?;
                         a.patches[i].colors[j] = cc;
                         b.patches[i].colors[j] = kc;
                     }
                 }
                 if let Some(lut) = &params.color_lut {
-                    let (la, lb) = self.lut(lut)?;
+                    let (la, lb) = self.lut(
+                        lut,
+                        params.color_lut_components.as_deref().map(|v| &v[..]),
+                        &params.color_space,
+                        params.rendering_intent,
+                    )?;
                     a.color_lut = Some(la);
                     b.color_lut = Some(lb);
                 }
@@ -291,7 +510,7 @@ impl Splitter<'_> {
                 let (ta, tb) = self.list(&params.tile)?;
                 let under = match &params.underlying_color {
                     Some(c) => {
-                        let (a, b) = self.colors(c)?;
+                        let (a, b) = self.colors(c, None)?;
                         (Some(a), Some(b))
                     }
                     None => (None, None),
@@ -358,11 +577,17 @@ impl Splitter<'_> {
     }
 
     #[expect(clippy::type_complexity)]
-    fn stops(&self, stops: &Arc<[ColorStop]>) -> Option<(Arc<[ColorStop]>, Arc<[ColorStop]>)> {
+    fn stops(
+        &self,
+        stops: &Arc<[ColorStop]>,
+        space: &ShadingColorSpace,
+        intent: u8,
+    ) -> Option<(Arc<[ColorStop]>, Arc<[ColorStop]>)> {
         let mut a = Vec::with_capacity(stops.len());
         let mut b = Vec::with_capacity(stops.len());
         for s in stops.iter() {
-            let (cc, kc) = self.colors(&s.color)?;
+            let source = Source::of_shading(space, &s.raw_components, intent);
+            let (cc, kc) = self.colors(&s.color, source)?;
             a.push(ColorStop {
                 color: cc,
                 ..s.clone()
@@ -376,11 +601,20 @@ impl Splitter<'_> {
     }
 
     #[expect(clippy::type_complexity)]
-    fn lut(&self, lut: &[DeviceColor]) -> Option<(Arc<Vec<DeviceColor>>, Arc<Vec<DeviceColor>>)> {
+    fn lut(
+        &self,
+        lut: &[DeviceColor],
+        components: Option<&[Vec<f64>]>,
+        space: &ShadingColorSpace,
+        intent: u8,
+    ) -> Option<(Arc<Vec<DeviceColor>>, Arc<Vec<DeviceColor>>)> {
         let mut a = Vec::with_capacity(lut.len());
         let mut b = Vec::with_capacity(lut.len());
-        for c in lut {
-            let (cc, kc) = self.colors(c)?;
+        for (i, c) in lut.iter().enumerate() {
+            let source = components
+                .and_then(|v| v.get(i))
+                .and_then(|comps| Source::of_shading(space, comps, intent));
+            let (cc, kc) = self.colors(c, source)?;
             a.push(cc);
             b.push(kc);
         }
@@ -409,7 +643,7 @@ impl Splitter<'_> {
                 params.overprint_mode,
                 color,
             )?;
-            let (cc, kc) = self.colors(color)?;
+            let (cc, kc) = self.colors(color, None)?;
             let mk = |color: DeviceColor| E::Image {
                 sample_data: Arc::clone(sample_data),
                 params: ImageParams {
@@ -438,6 +672,50 @@ impl Splitter<'_> {
             return None;
         }
         let gray = matches!(params.color_space, ImageColorSpace::DeviceGray);
+        // An ICC-based image converts through its profile into the output
+        // intent's CMYK, as a colour does (`ink`); one in the output
+        // intent's own profile is that ink already.
+        // An Indexed image over an ICC base converts its palette so.
+        let intent = params.rendering_intent;
+        let oi_ink: Option<std::borrow::Cow<'_, [u8]>> = match &params.color_space {
+            ImageColorSpace::ICCBased {
+                n: comps,
+                profile_hash,
+                ..
+            } => self.to_oi(profile_hash, *comps, &samples, n, intent),
+            ImageColorSpace::Indexed {
+                base,
+                hival,
+                lookup,
+            } => match base.as_ref() {
+                ImageColorSpace::ICCBased {
+                    n: comps,
+                    profile_hash,
+                    ..
+                } => {
+                    let entries = *hival as usize + 1;
+                    let palette = self.to_oi(profile_hash, *comps, lookup, entries, intent)?;
+                    let mut ink = vec![0u8; n * 4];
+                    for (i, px) in ink.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let idx = (*samples.get(i)? as usize).min(entries - 1);
+                        px.copy_from_slice(palette.get(idx * 4..idx * 4 + 4)?);
+                    }
+                    Some(std::borrow::Cow::Owned(ink))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        // The ICC-based CMYK profile `sample_pixel_cmyk`'s numbers are in,
+        // when it is not the output intent's.
+        let alternate = icc_cmyk_alternate(&params.color_space)
+            .filter(|h| self.icc.default_cmyk_hash() != Some(h) && self.icc.proofing_enabled())
+            .copied();
+        if let Some(ink) = &oi_ink
+            && ink.len() < n * 4
+        {
+            return None;
+        }
         let mut a = vec![0u8; n * 4];
         let mut b = vec![0u8; n * 4];
         for row in 0..h {
@@ -447,12 +725,18 @@ impl Splitter<'_> {
                 if alpha == 0 {
                     continue;
                 }
-                let ink: [u8; 4] = if gray {
+                let ink: [u8; 4] = if let Some(ink) = &oi_ink {
+                    [ink[i * 4], ink[i * 4 + 1], ink[i * 4 + 2], ink[i * 4 + 3]]
+                } else if gray {
                     [0, 0, 0, 255 - samples.get(i).copied()?]
                 } else if let Some((c, m, y, k)) =
                     sample_pixel_cmyk(&samples, &params.color_space, w, row, col)
                 {
-                    [c, m, y, k].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+                    let v = [c, m, y, k].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                    match &alternate {
+                        Some(hash) => self.alternate_ink(hash, intent, v)?,
+                        None => v,
+                    }
                 } else {
                     // Premultiplied, but opaque wherever it shows.
                     let rgb = [shown[i * 4], shown[i * 4 + 1], shown[i * 4 + 2]];
@@ -605,6 +889,24 @@ pub(super) fn merge(
         };
         let a = if transparent { alpha[i] } else { 255 };
         out[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, a]);
+    }
+}
+
+/// The ICC-based CMYK profile [`sample_pixel_cmyk`] reads a pixel's
+/// numbers in, for an image in `cs`: a Separation's or DeviceN's
+/// alternate, directly or under Indexed. A direct ICCBased or Indexed
+/// ICC base converts as a whole instead.
+fn icc_cmyk_alternate(cs: &ImageColorSpace) -> Option<&ProfileHash> {
+    match cs {
+        ImageColorSpace::Separation { alt_space, .. }
+        | ImageColorSpace::DeviceN { alt_space, .. } => match alt_space.as_ref() {
+            ImageColorSpace::ICCBased {
+                n: 4, profile_hash, ..
+            } => Some(profile_hash),
+            _ => None,
+        },
+        ImageColorSpace::Indexed { base, .. } => icc_cmyk_alternate(base),
+        _ => None,
     }
 }
 

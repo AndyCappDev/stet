@@ -37,6 +37,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   such a document still blends in CMYK. A page group whose `/CS` is an
   indirect reference to `/DeviceCMYK` is now recognised as CMYK; it was
   treated as having none. Reported by @hettich (#51).
+- **White blended onto white stays white.** Black specks appeared along
+  the anti-aliased edges of a white object blended onto white in Color
+  Dodge, Hue or Saturation, as the Ghent Workgroup's blend-mode test
+  patches draw them, inside a group. Taking a non-isolated group's
+  content back out of its backdrop could round a colour a level past its
+  opacity; Color Dodge read that as a source brighter than white, and
+  Hue and Saturation divided zero by zero, and each painted black. Both
+  the rounding and the two blend computations are fixed.
+- **Hue, Saturation, Color and Luminosity follow the spec's ClipColor.**
+  When blending pushed a channel below zero, the vendored rasteriser
+  clamped that channel alone instead of pulling all three toward the
+  luminosity, because it tested the wrong extreme. Luminosity of a dark
+  source over a saturated backdrop showed it most: black over orange came
+  out dark red instead of black, and now matches Ghostscript.
+- **`/All` with a gray or RGB alternate paints every ink.** The
+  Separation colorant `All` stands for every colorant at the tint, but
+  when its alternate space was not CMYK stet gave it no ink at all.
+  Simulated overprint and CMYK blending use that ink, so registration
+  marks and text in `All` could vanish there, while the rest of the page
+  drew them.
+- **Overlay and Hard Light no longer panic a debug build.** Rendering
+  either blend mode in a debug build of stet, or of a program linking
+  it, could stop with "attempt to multiply with overflow" in the
+  vendored rasteriser. A release build was not affected.
 
 ## [0.12.0] — 2026-11-28
 

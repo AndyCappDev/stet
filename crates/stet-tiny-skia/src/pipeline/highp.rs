@@ -444,10 +444,14 @@ blend_fn2!(color_burn, |s: f32x8, d: f32x8, sa: f32x8, da: f32x8|
     )
 );
 
+// Color Dodge takes a source at or past its alpha as white: a premultiplied
+// colour a rounding error over its alpha, which an equality test sent to the
+// division with a negative divisor, painting black where white was dodged
+// onto white.
 blend_fn2!(color_dodge, |s: f32x8, d: f32x8, sa: f32x8, da: f32x8|
     d.cmp_eq(f32x8::default()).blend(
         s * inv(da),
-        s.cmp_eq(sa).blend(
+        s.cmp_ge(sa).blend(
             s + d * inv(sa),
             sa * da.min((d * sa) * (sa - s).recip_fast()) + s * inv(da) + d * inv(sa)
         )
@@ -637,10 +641,29 @@ fn clip_color(r: &mut f32x8, g: &mut f32x8, b: &mut f32x8, a: f32x8) {
     let mx = r.max(g.max(*b));
     let l  = lum(*r, *g, *b);
 
+    // Both rescalings divide by the distance from the luminosity to the
+    // extreme channel, which is zero for a gray: then every channel *is*
+    // the luminosity, and the clip is to 0 or to `a` outright. Unguarded,
+    // a gray a rounding error above `a` (a premultiplied white over white,
+    // where `a * da` and the channels round apart) divided 0 by 0, and the
+    // NaN came out of `max` as a black pixel.
+    //
+    // The first rescaling applies when a channel is below zero (PDF 2.0
+    // §11.3.5.3 ClipColor, as Skia has it); this tested `mx >= 0`, true of
+    // nearly every colour, so the negative channel was clamped alone and
+    // Luminosity of a dark source over a saturated backdrop came out too
+    // bright.
+    let zero = f32x8::default();
     let clip = |mut c| {
-        c = mx.cmp_ge(f32x8::default()).blend(c, l + (c - l) * l / (l - mn));
-        c = mx.cmp_gt(a).blend(l + (c - l) * (a - l) / (mx - l), c);
-        c = c.max(f32x8::default()); // Sometimes without this we may dip just a little negative.
+        c = mn.cmp_lt(zero).blend(
+            (l - mn).cmp_gt(zero).blend(l + (c - l) * l / (l - mn), zero),
+            c,
+        );
+        c = mx.cmp_gt(a).blend(
+            (mx - l).cmp_gt(zero).blend(l + (c - l) * (a - l) / (mx - l), a),
+            c,
+        );
+        c = c.max(zero); // Sometimes without this we may dip just a little negative.
         c
     };
 

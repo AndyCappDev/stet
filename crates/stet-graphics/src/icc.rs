@@ -241,6 +241,13 @@ impl Clut4 {
 /// [`IccCache::cmyk_intent`].
 const OUTPUT_INTENT_DISPLAY: RenderingIntent = RenderingIntent::RelativeColorimetric;
 
+/// A conversion stage as 8-bit and `f64` executors: one stage of a
+/// proofing chain, here source → OutputIntent CMYK.
+type Stage1 = (
+    Arc<dyn TransformExecutor<u8> + Send + Sync>,
+    Arc<dyn TransformExecutor<f64> + Send + Sync>,
+);
+
 /// Cached ICC transform to sRGB (specific to source layout).
 #[derive(Clone)]
 struct CachedTransform {
@@ -277,6 +284,11 @@ struct CachedTransform {
     /// ICCBased RGB swatches inside a `/CS DeviceCMYK` page group
     /// (GWG 16.1).
     chain_stage1_per_intent: [Option<Arc<hand_rolled::HandRolledChainStage1Rgb>>; 4],
+    /// Per-intent stage 1 for any source kind (Gray, RGB, CMYK): source →
+    /// OutputIntent CMYK, the conversion a DeviceCMYK page group's
+    /// blending space takes a colour or an image sample through. Same
+    /// indexing as `chain_per_intent_*`; empty outside a proofing chain.
+    oi_stage1: [Option<Stage1>; 4],
     /// Number of source components.
     n: u32,
     /// Whether the source profile is Lab (needs value normalization).
@@ -648,6 +660,7 @@ impl IccCache {
             Default::default();
         let mut chain_stage1_per_intent: [Option<Arc<hand_rolled::HandRolledChainStage1Rgb>>; 4] =
             Default::default();
+        let mut oi_stage1: [Option<Stage1>; 4] = Default::default();
         let chain_data: Option<ChainPair> = if self.proofing_enabled
             && let Some(oi_hash) = self.default_cmyk_hash
             && oi_hash != hash
@@ -750,6 +763,7 @@ impl IccCache {
                     let i = intent as usize;
                     chain_per_intent_8bit[i] = Some(chain_8);
                     chain_per_intent_f64[i] = Some(chain_f);
+                    oi_stage1[i] = Some((stage1_arc.clone(), stage1_arc.clone()));
                     chain_stage1_per_intent[i] = Some(stage1_arc);
                 }
             }
@@ -809,6 +823,7 @@ impl IccCache {
                         continue;
                     };
                     let i = intent as usize;
+                    oi_stage1[i] = Some((s1_8.clone(), s1_f.clone()));
                     chain_per_intent_8bit[i] = Some(Arc::new(ChainedTransform {
                         stage1: s1_8,
                         stage2: stage2_8bit.clone(),
@@ -847,6 +862,7 @@ impl IccCache {
                     };
                     let stage1 = Arc::new(stage1);
                     let i = intent as usize;
+                    oi_stage1[i] = Some((stage1.clone(), stage1.clone()));
                     chain_per_intent_8bit[i] = Some(Arc::new(ChainedTransform {
                         stage1: stage1.clone(),
                         stage2: stage2_8bit.clone(),
@@ -1014,6 +1030,7 @@ impl IccCache {
                 chain_per_intent_8bit,
                 chain_per_intent_f64,
                 chain_stage1_per_intent,
+                oi_stage1,
                 n,
                 is_lab,
                 cmyk_tables,
@@ -1042,6 +1059,7 @@ impl IccCache {
                 chain_per_intent_8bit: Default::default(),
                 chain_per_intent_f64: Default::default(),
                 chain_stage1_per_intent: Default::default(),
+                oi_stage1: Default::default(),
                 n: 1,
                 is_lab: false,
                 cmyk_tables: None,
@@ -1073,9 +1091,10 @@ impl IccCache {
         }
     }
 
-    /// Convert RGB components through the proofing chain's stage 1 to
-    /// the OutputIntent's CMYK ink values. Returns `None` when no
-    /// hand-rolled chain exists for this profile (the document isn't
+    /// Convert a colour's components (Gray, RGB or CMYK, as the profile
+    /// has them) through the proofing chain's stage 1 to the
+    /// OutputIntent's CMYK ink values. Returns `None` when no
+    /// chain exists for this profile (the document isn't
     /// PDF/X, or the profile shape is unsupported), in which case the
     /// caller should leave `DeviceColor::native_cmyk` as `None` and the
     /// renderer falls back to its sRGB-derived approximation. The
@@ -1090,7 +1109,16 @@ impl IccCache {
     ) -> Option<[f64; 4]> {
         let cached = self.transforms.get(hash)?;
         if cached.n != 3 {
-            return None;
+            let (_, stage1) = cached.oi_stage1[intent as usize]
+                .as_ref()
+                .or(cached.oi_stage1[RenderingIntent::RelativeColorimetric as usize].as_ref())?;
+            let n = cached.n as usize;
+            let src: Vec<f64> = (0..n)
+                .map(|i| components.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0))
+                .collect();
+            let mut out = [0.0f64; 4];
+            stage1.transform(&src, &mut out).ok()?;
+            return Some(out.map(|v| v.clamp(0.0, 1.0)));
         }
         let stage1 = cached.chain_stage1_per_intent[intent as usize]
             .as_ref()
@@ -1102,6 +1130,28 @@ impl IccCache {
         let g = components.get(1).copied().unwrap_or(0.0).clamp(0.0, 1.0);
         let b = components.get(2).copied().unwrap_or(0.0).clamp(0.0, 1.0);
         Some(stage1.sample_cmyk_f64(r, g, b))
+    }
+
+    /// Convert 8-bit image samples through the proofing chain's stage 1 to
+    /// OutputIntent CMYK ink, 4 bytes per pixel: what
+    /// [`Self::convert_to_oi_cmyk`] does for one colour. `None` outside a
+    /// proofing chain, or when `samples` is short.
+    pub fn convert_image_to_oi_cmyk(
+        &self,
+        hash: &ProfileHash,
+        samples: &[u8],
+        pixel_count: usize,
+        intent: RenderingIntent,
+    ) -> Option<Vec<u8>> {
+        let cached = self.transforms.get(hash)?;
+        let (stage1, _) = cached.oi_stage1[intent as usize]
+            .as_ref()
+            .or(cached.oi_stage1[RenderingIntent::RelativeColorimetric as usize].as_ref())?;
+        let len = pixel_count.checked_mul(cached.n as usize)?;
+        let src = samples.get(..len)?;
+        let mut out = vec![0u8; pixel_count.checked_mul(4)?];
+        stage1.transform(src, &mut out).ok()?;
+        Some(out)
     }
 
     /// Convert a single color through an ICC profile to sRGB.

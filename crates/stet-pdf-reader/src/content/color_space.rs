@@ -738,15 +738,16 @@ pub fn components_to_device_color_icc_with_intent(
                     _ => DeviceColor::from_gray(1.0 - tint),
                 }
             };
-            // For CMYK process colorants (Cyan/Magenta/Yellow/Black), ensure
-            // native_cmyk is set even when the alternate space is non-CMYK
-            // (e.g. ICCBased RGB). Without this, overprint simulation uses
+            // For CMYK process colorants (Cyan/Magenta/Yellow/Black, and
+            // All, which is every one of them), ensure native_cmyk is set
+            // even when the alternate space is non-CMYK (e.g. ICCBased RGB
+            // or DeviceGray). Without this, overprint simulation uses
             // the (1-r, 1-g, 1-b, 0) fallback which puts Black ink into C+M+Y
             // instead of K, making Separation /Black strokes invisible when
             // painted_channels = CMYK_K.
             if color.native_cmyk.is_none() {
                 use stet_graphics::device::{
-                    CMYK_C, CMYK_K, CMYK_M, CMYK_Y, cmyk_channel_for_name,
+                    CMYK_ALL, CMYK_C, CMYK_K, CMYK_M, CMYK_Y, cmyk_channel_for_name,
                 };
                 let ch = cmyk_channel_for_name(name);
                 if ch != 0 {
@@ -755,6 +756,7 @@ pub fn components_to_device_color_icc_with_intent(
                         CMYK_M => (0.0, tint, 0.0, 0.0),
                         CMYK_Y => (0.0, 0.0, tint, 0.0),
                         CMYK_K => (0.0, 0.0, 0.0, tint),
+                        CMYK_ALL => (tint, tint, tint, tint),
                         _ => (0.0, 0.0, 0.0, 0.0),
                     };
                     color.native_cmyk = Some((c, m, y, k));
