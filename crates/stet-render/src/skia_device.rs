@@ -15,6 +15,8 @@ use stet_tiny_skia::{
     Mask, Paint, Path, PathBuilder, Pixmap, Stroke, StrokeDash, Transform,
 };
 
+mod cmyk_blend;
+
 use crate::clip_neighbours::{ClipEdgeState, ClipNeighbours, Meeting, MetPiece, clip_key};
 #[cfg(feature = "ps-device")]
 use stet_core::device::OutputDevice;
@@ -12537,35 +12539,25 @@ fn render_banded_to_sink(
     page_background: PageBackground,
     layer_set: &LayerSet,
 ) -> Result<(), String> {
-    // Precompute Y bounding boxes for culling
-    let bboxes = precompute_bboxes(list, dpi);
-
-    // Build clip epochs — groups of elements between InitClip boundaries.
-    // Epochs whose paint elements don't overlap a band can be skipped entirely,
-    // avoiding both the per-element iteration AND clip mask rasterization.
-    let epochs = build_clip_epochs(list, &bboxes);
-
-    // Pre-populate clip_mask_seen so repeated clip paths get cached from first band
-    let clip_seen = precompute_clip_seen(list);
-    let clip_neighbours = ClipNeighbours::build(list);
-
-    let needs_cmyk_buffer = page_needs_cmyk_buffer(list);
-
-    // Pre-convert and prescale images once (instead of per-band)
-    let preprocessed_images = preprocess_images_for_bands(list, Some(icc_cache), layer_set);
-
-    // Extra rows rendered above and below each band to provide anti-aliasing
-    // context at band seams. Without this, tiny-skia clips geometry at the
-    // pixmap edge, producing visible discontinuities in thin diagonal strokes.
-    const BAND_OVERLAP: u32 = 6;
-
-    let render_h = band_h + 2 * BAND_OVERLAP;
+    // A DeviceCMYK page group composites in CMYK: two complement passes,
+    // merged per band (`cmyk_blend`).
+    let planes = if cmyk_blend::takes_cmyk_path(list) {
+        cmyk_blend::split(list, icc_cache)
+    } else {
+        None
+    };
+    let preps: Vec<BandPrep<'_>> = match &planes {
+        Some(p) => vec![
+            BandPrep::new(&p.cmy, dpi, icc_cache, layer_set),
+            BandPrep::new(&p.k, dpi, icc_cache, layer_set),
+        ],
+        None => vec![BandPrep::new(list, dpi, icc_cache, layer_set)],
+    };
 
     // Initialize the sink for this page
     sink.begin_page(page_w, page_h)?;
 
     let num_bands = page_h.div_ceil(band_h);
-    let elements = list.elements();
     let row_bytes = page_w as usize * 4;
     let icc_ref = Some(icc_cache);
 
@@ -12573,108 +12565,36 @@ fn render_banded_to_sink(
     let render_band = |band_idx: u32| -> Vec<u8> {
         let y_start = band_idx * band_h;
         let actual_h = (page_h - y_start).min(band_h);
-
-        let render_y_start = y_start.saturating_sub(BAND_OVERLAP);
-        let render_y_end_f = ((y_start + actual_h + BAND_OVERLAP).min(page_h)) as f64;
-        let band_offset = y_start - render_y_start;
-
-        let mut band_pixmap = Pixmap::new(page_w, render_h).expect("Failed to create band pixmap");
-        // Start transparent — white background composited after content rendering
-        band_pixmap.as_mut().data_mut().fill(0x00);
-        let mesh_crowd = MeshCrowd::build(
-            list,
-            layer_set,
-            (0.0, render_y_start as f32),
-            (1.0, 1.0),
-            (page_w, render_h),
-        );
-
-        let cmyk_buf = if needs_cmyk_buffer {
-            // CMYK buffer for the render region (including overlap)
-            Some(vec![0.0f32; page_w as usize * render_h as usize * 4])
-        } else {
-            None
-        };
-
-        let mut band_state = BandState {
-            clip_region: None,
-            spare_mask: None,
-            clip_mask_cache: HashMap::new(),
-            clip_mask_seen: clip_seen.clone(),
-            clip_meetings: ClipMeetings::default(),
-            stroke_run: StrokeRun::default(),
-            mask_pool: Vec::new(),
-            cmyk_buffer: cmyk_buf,
-            op_bg_snapshot: None,
-            op_touched: None,
-            spot_mask: None,
-        };
-
-        // Epoch-based replay
-        for epoch in &epochs {
-            if !epoch.has_erase_page {
-                match epoch.paint_bbox {
-                    Some(ref pb)
-                        if pb.y_max <= render_y_start as f64 || pb.y_min >= render_y_end_f =>
-                    {
-                        continue;
-                    }
-                    None => continue,
-                    _ => {}
-                }
-            }
-
-            for i in epoch.start_idx..epoch.end_idx {
-                // OcgGroups containing Clip/InitClip must always be
-                // processed so their clip-state changes apply for every
-                // band — per-element Y culling would strand clip mutations
-                // inside a group whose paint content doesn't touch the
-                // current band.
-                let force_process = matches!(
-                    &elements[i],
-                    DisplayElement::OcgGroup { elements: inner, .. }
-                        if contains_clip_op(inner)
-                );
-                if !force_process
-                    && let Some(ref bbox) = bboxes[i]
-                    && (bbox.y_max <= render_y_start as f64 || bbox.y_min >= render_y_end_f)
-                {
-                    continue;
-                }
-                let ctx = RenderContext {
-                    vp_x: 0.0,
-                    vp_y: render_y_start as f32,
-                    scale_x: 1.0,
-                    scale_y: 1.0,
-                    out_w: page_w,
-                    out_h: render_h,
-                    effective_dpi: dpi,
-                    icc: icc_ref,
-                    image_cache: None,
-                    preprocessed: Some(&preprocessed_images),
-                    elem_idx: i,
-                    no_aa,
-                    opm_zero_transparent: false,
-                    knockout_painter_pass: KnockoutPainterPass::None,
-                    parent_group_isolated: false,
-                    alpha_extraction_pass: false,
-                    layer_set,
-                    clip_neighbours: Some(&clip_neighbours),
-                    mesh_crowd: Some(&mesh_crowd),
-                    enclosing_clip: None,
-                    transfer_suppressed: false,
-                };
-                render_element(&mut band_pixmap, &mut band_state, &elements[i], &ctx);
-            }
+        let band_offset = y_start - y_start.saturating_sub(BAND_OVERLAP);
+        let start_byte = band_offset as usize * row_bytes;
+        let total_bytes = actual_h as usize * row_bytes;
+        if let [cmy, k] = &preps[..] {
+            let a = cmy.render_band(
+                page_w, page_h, band_h, band_idx, dpi, icc_ref, no_aa, layer_set,
+            );
+            let b = k.render_band(
+                page_w, page_h, band_h, band_idx, dpi, icc_ref, no_aa, layer_set,
+            );
+            let range = start_byte..start_byte + total_bytes;
+            let mut out = vec![0u8; total_bytes];
+            cmyk_blend::merge(
+                &a.data()[range.clone()],
+                &b.data()[range],
+                &mut out,
+                icc_ref,
+                page_background,
+            );
+            return out;
         }
+        let mut band_pixmap = preps[0].render_band(
+            page_w, page_h, band_h, band_idx, dpi, icc_ref, no_aa, layer_set,
+        );
 
         // Composite content onto white background (premultiplied alpha), or
         // keep it transparent
         finish_page_pixels(band_pixmap.data_mut(), page_background);
 
         // Extract only the actual band rows (skip overlap)
-        let start_byte = band_offset as usize * row_bytes;
-        let total_bytes = actual_h as usize * row_bytes;
         band_pixmap.data()[start_byte..start_byte + total_bytes].to_vec()
     };
 
@@ -12715,6 +12635,159 @@ fn render_banded_to_sink(
     }
 
     sink.end_page()
+}
+
+/// Extra rows rendered above and below each band to provide anti-aliasing
+/// context at band seams. Without this, tiny-skia clips geometry at the
+/// pixmap edge, producing visible discontinuities in thin diagonal strokes.
+const BAND_OVERLAP: u32 = 6;
+
+/// What banded rendering computes once per display list, before its bands.
+struct BandPrep<'a> {
+    list: &'a DisplayList,
+    /// Y bounding boxes for culling.
+    bboxes: Vec<Option<YBBox>>,
+    /// Groups of elements between InitClip boundaries. Epochs whose paint
+    /// elements don't overlap a band can be skipped entirely, avoiding both
+    /// the per-element iteration AND clip mask rasterization.
+    epochs: Vec<ClipEpoch>,
+    /// Pre-populated so repeated clip paths get cached from the first band.
+    clip_seen: HashSet<u64>,
+    clip_neighbours: ClipNeighbours,
+    needs_cmyk_buffer: bool,
+    /// Images converted and prescaled once (instead of per band).
+    preprocessed_images: Vec<CacheEntry<PreprocessedImage>>,
+}
+
+impl<'a> BandPrep<'a> {
+    fn new(list: &'a DisplayList, dpi: f64, icc_cache: &IccCache, layer_set: &LayerSet) -> Self {
+        let bboxes = precompute_bboxes(list, dpi);
+        let epochs = build_clip_epochs(list, &bboxes);
+        Self {
+            list,
+            epochs,
+            bboxes,
+            clip_seen: precompute_clip_seen(list),
+            clip_neighbours: ClipNeighbours::build(list),
+            needs_cmyk_buffer: page_needs_cmyk_buffer(list),
+            preprocessed_images: preprocess_images_for_bands(list, Some(icc_cache), layer_set),
+        }
+    }
+
+    /// Render band `band_idx` with `BAND_OVERLAP` rows of context above and
+    /// below, into a pixmap of premultiplied pixels that starts transparent.
+    #[expect(clippy::too_many_arguments)]
+    fn render_band(
+        &self,
+        page_w: u32,
+        page_h: u32,
+        band_h: u32,
+        band_idx: u32,
+        dpi: f64,
+        icc_ref: Option<&IccCache>,
+        no_aa: bool,
+        layer_set: &LayerSet,
+    ) -> Pixmap {
+        let render_h = band_h + 2 * BAND_OVERLAP;
+        let elements = self.list.elements();
+        let bboxes = &self.bboxes;
+        let y_start = band_idx * band_h;
+        let actual_h = (page_h - y_start).min(band_h);
+
+        let render_y_start = y_start.saturating_sub(BAND_OVERLAP);
+        let render_y_end_f = ((y_start + actual_h + BAND_OVERLAP).min(page_h)) as f64;
+
+        let mut band_pixmap = Pixmap::new(page_w, render_h).expect("Failed to create band pixmap");
+        // Start transparent — white background composited after content rendering
+        band_pixmap.as_mut().data_mut().fill(0x00);
+        let mesh_crowd = MeshCrowd::build(
+            self.list,
+            layer_set,
+            (0.0, render_y_start as f32),
+            (1.0, 1.0),
+            (page_w, render_h),
+        );
+
+        let cmyk_buf = if self.needs_cmyk_buffer {
+            // CMYK buffer for the render region (including overlap)
+            Some(vec![0.0f32; page_w as usize * render_h as usize * 4])
+        } else {
+            None
+        };
+
+        let mut band_state = BandState {
+            clip_region: None,
+            spare_mask: None,
+            clip_mask_cache: HashMap::new(),
+            clip_mask_seen: self.clip_seen.clone(),
+            clip_meetings: ClipMeetings::default(),
+            stroke_run: StrokeRun::default(),
+            mask_pool: Vec::new(),
+            cmyk_buffer: cmyk_buf,
+            op_bg_snapshot: None,
+            op_touched: None,
+            spot_mask: None,
+        };
+
+        // Epoch-based replay
+        for epoch in &self.epochs {
+            if !epoch.has_erase_page {
+                match epoch.paint_bbox {
+                    Some(ref pb)
+                        if pb.y_max <= render_y_start as f64 || pb.y_min >= render_y_end_f =>
+                    {
+                        continue;
+                    }
+                    None => continue,
+                    _ => {}
+                }
+            }
+
+            for i in epoch.start_idx..epoch.end_idx {
+                // OcgGroups containing Clip/InitClip must always be
+                // processed so their clip-state changes apply for every
+                // band — per-element Y culling would strand clip mutations
+                // inside a group whose paint content doesn't touch the
+                // current band.
+                let force_process = matches!(
+                    &elements[i],
+                    DisplayElement::OcgGroup { elements: inner, .. }
+                        if contains_clip_op(inner)
+                );
+                if !force_process
+                    && let Some(ref bbox) = bboxes[i]
+                    && (bbox.y_max <= render_y_start as f64 || bbox.y_min >= render_y_end_f)
+                {
+                    continue;
+                }
+                let ctx = RenderContext {
+                    vp_x: 0.0,
+                    vp_y: render_y_start as f32,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    out_w: page_w,
+                    out_h: render_h,
+                    effective_dpi: dpi,
+                    icc: icc_ref,
+                    image_cache: None,
+                    preprocessed: Some(&self.preprocessed_images),
+                    elem_idx: i,
+                    no_aa,
+                    opm_zero_transparent: false,
+                    knockout_painter_pass: KnockoutPainterPass::None,
+                    parent_group_isolated: false,
+                    alpha_extraction_pass: false,
+                    layer_set,
+                    clip_neighbours: Some(&self.clip_neighbours),
+                    mesh_crowd: Some(&mesh_crowd),
+                    enclosing_clip: None,
+                    transfer_suppressed: false,
+                };
+                render_element(&mut band_pixmap, &mut band_state, &elements[i], &ctx);
+            }
+        }
+        band_pixmap
+    }
 }
 
 /// 2D bounding box in device pixels.
@@ -15156,6 +15229,9 @@ pub fn render_to_rgba_with_background(
     // Register any ICC profiles from shadings in the display list
     // (the caller's cache only has image profiles)
     register_shading_icc_profiles(list, &mut icc_cache);
+    if list.page_group_color_space() == stet_graphics::display_list::GroupColorSpace::DeviceCMYK {
+        icc_cache.prepare_reverse_cmyk();
+    }
 
     let mut sink = MemorySink {
         data: Vec::new(),
