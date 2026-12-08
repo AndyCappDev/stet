@@ -1300,28 +1300,42 @@ impl<'a> PdfDocument<'a> {
             &self.ocg_off,
         );
 
-        // Check if the page has a DeviceCMYK transparency group — if so,
-        // RGB colors need round-tripping through CMYK to match compositing
-        // in CMYK space (mutes saturated out-of-gamut RGB colors).
+        // Check if the page composites in CMYK — if so, RGB colors need
+        // round-tripping through CMYK to match compositing in CMYK space
+        // (mutes saturated out-of-gamut RGB colors).
         //
-        // PDF/X-4 files often omit an explicit page /Group but declare a
-        // CMYK destination via /OutputIntents. Treat those as having an
-        // implicit DeviceCMYK group so DeviceGray content (e.g. JBIG2
-        // images marked /ColorSpace /DeviceGray) is K-only-promoted to
-        // match DeviceCMYK [0,0,0,K] fills painted alongside it
-        // (GWG 17.3 JBIG2 compression test).
-        let explicit_cmyk_group = if let Ok(page_obj) = self.resolver.resolve(info.obj_num, 0)
-            && let Some(page_dict) = page_obj.as_dict()
-            && let Some(group_obj) = page_dict.get(b"Group")
-            && let Ok(group_resolved) = self.resolver.deref(group_obj)
-            && let Some(group_dict) = group_resolved.as_dict()
-            && group_dict.get_name(b"CS") == Some(b"DeviceCMYK")
-        {
-            true
-        } else {
-            false
+        // A page group of `/DeviceCMYK` does. PDF/X-4 files often omit the
+        // page group's `/CS` but declare a CMYK destination via
+        // /OutputIntents; treat those as having an implicit DeviceCMYK
+        // group, so DeviceGray content (e.g. JBIG2 images marked
+        // /ColorSpace /DeviceGray) is K-only-promoted to match DeviceCMYK
+        // [0,0,0,K] fills painted alongside it (GWG 17.3 JBIG2 compression
+        // test). A page group that names an RGB or gray space composites
+        // in that space, output intent or not: Ghostscript blends such a
+        // page in RGB.
+        //
+        // An `/ICCBased` CMYK page group is not taken as DeviceCMYK here:
+        // it should round-trip colours through its own profile, not the
+        // DeviceCMYK one, and doing so muted the greens of
+        // `pdf_samples/5952.pdf` that Ghostscript keeps.
+        use stet_graphics::display_list::GroupColorSpace;
+        let page_dict_obj = self.resolver.resolve(info.obj_num, 0).ok();
+        let page_dict = page_dict_obj.as_ref().and_then(|o| o.as_dict());
+        // `/CS` may be an indirect reference to the name
+        // (`pdf_samples/0000769.pdf`).
+        let explicit_cmyk_group = page_dict
+            .and_then(|d| d.get(b"Group"))
+            .and_then(|g| self.resolver.deref(g).ok())
+            .and_then(|g| g.as_dict()?.get(b"CS").cloned())
+            .and_then(|cs| self.resolver.deref(&cs).ok())
+            .is_some_and(|cs| cs.as_name() == Some(&b"DeviceCMYK"[..]));
+        let page_group_cs = page_dict.map_or(GroupColorSpace::Inherited, |d| {
+            interpreter.group_color_space(d)
+        });
+        let page_group_is_cmyk = match page_group_cs {
+            GroupColorSpace::DeviceRGB | GroupColorSpace::DeviceGray => false,
+            _ => explicit_cmyk_group || self.output_intent_icc.is_some(),
         };
-        let page_group_is_cmyk = explicit_cmyk_group || self.output_intent_icc.is_some();
         if page_group_is_cmyk {
             interpreter.set_page_group_cmyk();
         }

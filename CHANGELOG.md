@@ -22,6 +22,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `FDArray` fonts' matrices by 1000 to match, as Ghostscript does;
   without that the glyphs came out a thousandth of their size.
   Reported by @gitmaru0 (#50).
+- **A transparency group drawn with a blend mode is blended once.** A
+  PDF that sets a blend mode and then draws a group form, which is how
+  Illustrator and InDesign write a Multiply or Screen object, had the
+  blend mode applied twice: once to the group's content inside it and
+  again to the finished group. The PDF specification starts a group's
+  blend mode at Normal, as stet already did for its opacity and soft
+  mask. A Multiply group of cyan over magenta came out with a blue of
+  72 where it should be 131, as Ghostscript gives.
+- **A PDF page whose transparency group is RGB blends in RGB.** A page
+  group of `/DeviceRGB` (or another RGB or gray space) blended in CMYK
+  whenever the document had a CMYK output intent; Ghostscript blends it
+  in RGB, and stet now does too. A page group without a colour space in
+  such a document still blends in CMYK. A page group whose `/CS` is an
+  indirect reference to `/DeviceCMYK` is now recognised as CMYK; it was
+  treated as having none. Reported by @hettich (#51).
 
 ## [0.12.0] — 2026-11-28
 

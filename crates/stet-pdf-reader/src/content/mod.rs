@@ -6988,9 +6988,12 @@ impl<'a> ContentInterpreter<'a> {
             let group_blend_mode = self.gstate.blend_mode;
             let group_alpha = self.gstate.fill_alpha;
 
-            // Reset alpha and soft mask inside the group: elements render at
-            // full opacity. The inherited alpha is applied when compositing
-            // the group as a whole, avoiding double-application of alpha.
+            // Reset alpha, soft mask and blend mode inside the group, as ISO
+            // 32000-1 §11.6.6 requires: elements render at full opacity and
+            // blend Normal. The inherited alpha and blend mode are applied
+            // when compositing the group as a whole; keeping them inside
+            // too applied them twice (a Multiply group multiplied its
+            // content into the backdrop, then the result again).
             // Clearing soft_mask prevents the parent's SMask from leaking
             // into q/Q flush detection inside the group — without this,
             // inner Q restores see the parent SMask in the saved state and
@@ -6998,6 +7001,7 @@ impl<'a> ContentInterpreter<'a> {
             self.gstate.fill_alpha = 1.0;
             self.gstate.stroke_alpha = 1.0;
             self.gstate.soft_mask = None;
+            self.gstate.blend_mode = 0;
 
             // Render group contents into a separate sub-DisplayList
             let mut group_list = DisplayList::new();
@@ -7030,7 +7034,7 @@ impl<'a> ContentInterpreter<'a> {
             // Extract isolated and knockout flags from Group dict
             let isolated = self.get_group_isolated(dict);
             let knockout = self.get_group_knockout(dict);
-            let color_space = self.get_group_color_space(dict);
+            let color_space = self.group_color_space(dict);
 
             // Push Group element to parent display list
             self.display_list.push(DisplayElement::Group {
@@ -7147,10 +7151,11 @@ impl<'a> ContentInterpreter<'a> {
         }
     }
 
-    /// Extract the `/CS` color space from a Form XObject's `/Group` dict and
-    /// classify it for rendering purposes. Returns `Inherited` when the entry
-    /// is missing or refers to a color space we don't categorise here.
-    fn get_group_color_space(
+    /// Extract the `/CS` color space from the `/Group` dict of a Form
+    /// XObject or a page, and classify it for rendering purposes. Returns
+    /// `Inherited` when the entry is missing or refers to a color space we
+    /// don't categorise here.
+    pub(crate) fn group_color_space(
         &self,
         dict: &PdfDict,
     ) -> stet_graphics::display_list::GroupColorSpace {
@@ -8325,12 +8330,14 @@ impl<'a> ContentInterpreter<'a> {
         // use the form's coordinate system, not the parent's.
         self.content_stream_ctm = self.gstate.ctm;
 
-        // Reset alpha and soft mask: the mask form is an independent rendering
-        // context. Without this, the parent's ca/CA leak into the mask form
-        // (e.g. ca=0.9 making mask form elements semi-transparent).
+        // Reset alpha, soft mask and blend mode, as for any transparency
+        // group (ISO 32000-1 §11.6.6): the mask form is an independent
+        // rendering context. Without this, the parent's ca/CA leak into the
+        // mask form (e.g. ca=0.9 making mask form elements semi-transparent).
         self.gstate.fill_alpha = 1.0;
         self.gstate.stroke_alpha = 1.0;
         self.gstate.soft_mask = None;
+        self.gstate.blend_mode = 0;
 
         // Compute device-space bbox now, before interpret_stream modifies the
         // CTM via `cm` operators. The form BBox is in the form's coordinate
