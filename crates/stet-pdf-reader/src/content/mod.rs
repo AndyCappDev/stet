@@ -5568,6 +5568,16 @@ impl<'a> ContentInterpreter<'a> {
             };
             if big_enough {
                 let cached = cached.clone();
+                if let ImageColorSpace::Mask { polarity, .. } = cached.color_space
+                    && self.paint_image_mask_from_fill(
+                        &cached.sample_data,
+                        cached.width,
+                        cached.height,
+                        polarity,
+                    )
+                {
+                    return Ok(());
+                }
                 return self.emit_cached_image(cached);
             }
         }
@@ -5895,209 +5905,7 @@ impl<'a> ContentInterpreter<'a> {
             _ => None,
         };
 
-        // Image matrix: [width 0 0 -height 0 height] maps unit square to image
-        let image_matrix =
-            Matrix::new(width as f64, 0.0, 0.0, -(height as f64), 0.0, height as f64);
-
-        // Imagemask with shading pattern fill: use SoftMasked to clip shading to mask shape
-        if is_image_mask && self.gstate.fill_shading_pattern.is_some() {
-            let shading_box = self.gstate.fill_shading_pattern.clone().unwrap();
-            let row_bytes = width.div_ceil(8);
-            let mut gray = vec![0u8; (width * height) as usize];
-            for y in 0..height {
-                for x in 0..width {
-                    let byte_idx = (y * row_bytes + x / 8) as usize;
-                    let bit_idx = 7 - (x % 8);
-                    let bit = if byte_idx < sample_data.len() {
-                        (sample_data[byte_idx] >> bit_idx) & 1
-                    } else {
-                        0
-                    };
-                    let painted = if polarity { bit == 1 } else { bit == 0 };
-                    gray[(y * width + x) as usize] = if painted { 255 } else { 0 };
-                }
-            }
-
-            let mut mask_dl = DisplayList::new();
-            mask_dl.push(DisplayElement::Image {
-                sample_data: Arc::new(gray),
-                params: ImageParams {
-                    jpeg: None,
-                    width,
-                    height,
-                    color_space: ImageColorSpace::DeviceGray,
-                    bits_per_component: 8,
-                    ctm: self.gstate.ctm,
-                    image_matrix,
-                    interpolate: false,
-                    mask_color: None,
-                    alpha: 1.0,
-                    blend_mode: 0,
-                    overprint: false,
-                    overprint_mode: 0,
-                    opm_paired: false,
-                    painted_channels: 0,
-                    alpha_is_shape: false,
-                    rendering_intent: DEFAULT_RENDERING_INTENT,
-                    transfer: Default::default(),
-                },
-            });
-
-            let mut content_dl = DisplayList::new();
-            for elem in shading_box.0.elements() {
-                content_dl.push(elem.clone());
-            }
-
-            let corners = [
-                self.gstate.ctm.transform_point(0.0, 0.0),
-                self.gstate.ctm.transform_point(width as f64, 0.0),
-                self.gstate.ctm.transform_point(0.0, height as f64),
-                self.gstate.ctm.transform_point(width as f64, height as f64),
-            ];
-            let x_min = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
-            let y_min = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
-            let x_max = corners
-                .iter()
-                .map(|c| c.0)
-                .fold(f64::NEG_INFINITY, f64::max);
-            let y_max = corners
-                .iter()
-                .map(|c| c.1)
-                .fold(f64::NEG_INFINITY, f64::max);
-
-            let parent_clip_bbox = self.current_clip_bbox();
-            self.display_list.push(DisplayElement::SoftMasked {
-                mask: mask_dl,
-                content: content_dl,
-                params: SoftMaskParams {
-                    subtype: SoftMaskSubtype::Luminosity,
-                    bbox: [x_min, y_min, x_max, y_max],
-                    backdrop_color: None,
-                    transfer_invert: false,
-                    has_nested_mask_scope: false,
-                    parent_clip_bbox,
-                },
-                mask_cache: Arc::new(Mutex::new(None)),
-            });
-            return Ok(());
-        }
-
-        // OPM 1 + overprint on + CMYK all-zero fill + no pattern: "no ink" means
-        // don't paint.  Skip the ImageMask so underlying content shows through.
-        // When a pattern IS active, the pattern provides the real color and
-        // the ImageMask acts as a text stencil — it must still render.
-        // NOTE: OPM only takes effect when overprint (OP/op) is enabled.
-        if is_image_mask
-            && self.gstate.overprint
-            && self.gstate.overprint_mode == 1
-            && self.gstate.fill_pattern.is_none()
-            && self.gstate.fill_shading_pattern.is_none()
-            && self.gstate.fill_color.native_cmyk == Some((0.0, 0.0, 0.0, 0.0))
-        {
-            return Ok(());
-        }
-
-        // Imagemask with tiling pattern fill: use SoftMasked to clip pattern to mask shape.
-        // The ImageMask provides the text stencil and the pattern provides the color.
-        // We emit tile images directly (composing their CTM with the pattern matrix)
-        // rather than using PatternFill, because the pattern tile covers the full page
-        // and each strip has unique image data — the tiling renderer can't handle this
-        // efficiently.
-        if is_image_mask && self.gstate.fill_pattern.is_some() {
-            let pattern = self.gstate.fill_pattern.clone().unwrap();
-            let row_bytes = width.div_ceil(8);
-            let mut gray = vec![0u8; (width * height) as usize];
-            for y in 0..height {
-                for x in 0..width {
-                    let byte_idx = (y * row_bytes + x / 8) as usize;
-                    let bit_idx = 7 - (x % 8);
-                    let bit = if byte_idx < sample_data.len() {
-                        (sample_data[byte_idx] >> bit_idx) & 1
-                    } else {
-                        0
-                    };
-                    let painted = if polarity { bit == 1 } else { bit == 0 };
-                    gray[(y * width + x) as usize] = if painted { 255 } else { 0 };
-                }
-            }
-
-            let mut mask_dl = DisplayList::new();
-            mask_dl.push(DisplayElement::Image {
-                sample_data: Arc::new(gray),
-                params: ImageParams {
-                    jpeg: None,
-                    width,
-                    height,
-                    color_space: ImageColorSpace::DeviceGray,
-                    bits_per_component: 8,
-                    ctm: self.gstate.ctm,
-                    image_matrix,
-                    interpolate: false,
-                    mask_color: None,
-                    alpha: 1.0,
-                    blend_mode: 0,
-                    overprint: false,
-                    overprint_mode: 0,
-                    opm_paired: false,
-                    painted_channels: 0,
-                    alpha_is_shape: false,
-                    rendering_intent: DEFAULT_RENDERING_INTENT,
-                    transfer: Default::default(),
-                },
-            });
-
-            let corners = [
-                self.gstate.ctm.transform_point(0.0, 0.0),
-                self.gstate.ctm.transform_point(width as f64, 0.0),
-                self.gstate.ctm.transform_point(0.0, height as f64),
-                self.gstate.ctm.transform_point(width as f64, height as f64),
-            ];
-            let x_min = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
-            let y_min = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
-            let x_max = corners
-                .iter()
-                .map(|c| c.0)
-                .fold(f64::NEG_INFINITY, f64::max);
-            let y_max = corners
-                .iter()
-                .map(|c| c.1)
-                .fold(f64::NEG_INFINITY, f64::max);
-
-            // Emit tile images directly as content, composing their CTM with
-            // the pattern matrix to place them in device space.
-            let pm = &pattern.pattern_matrix;
-            let mut content_dl = DisplayList::new();
-            for elem in pattern.tile.elements() {
-                if let DisplayElement::Image {
-                    sample_data: sd,
-                    params: ip,
-                } = elem
-                {
-                    let dev_ctm = pm.multiply(&ip.ctm);
-                    content_dl.push(DisplayElement::Image {
-                        sample_data: sd.clone(),
-                        params: ImageParams {
-                            ctm: dev_ctm,
-                            ..ip.clone()
-                        },
-                    });
-                }
-            }
-
-            let parent_clip_bbox = self.current_clip_bbox();
-            self.display_list.push(DisplayElement::SoftMasked {
-                mask: mask_dl,
-                content: content_dl,
-                params: SoftMaskParams {
-                    subtype: SoftMaskSubtype::Luminosity,
-                    bbox: [x_min, y_min, x_max, y_max],
-                    backdrop_color: None,
-                    transfer_invert: false,
-                    has_nested_mask_scope: false,
-                    parent_clip_bbox,
-                },
-                mask_cache: Arc::new(Mutex::new(None)),
-            });
+        if is_image_mask && self.paint_image_mask_from_fill(&sample_data, width, height, polarity) {
             return Ok(());
         }
 
@@ -6486,6 +6294,224 @@ impl<'a> ContentInterpreter<'a> {
         Ok(())
     }
 
+    /// Paint an image mask whose fill is a pattern, or that overprint mode
+    /// 1 leaves unpainted: `true` when done so, `false` for a mask that
+    /// paints the current colour as a plain `Mask` image. `samples` are its
+    /// packed 1-bit rows. Each depends on the graphics state at the paint,
+    /// so a mask served from the image cache takes this too.
+    fn paint_image_mask_from_fill(
+        &mut self,
+        sample_data: &[u8],
+        width: u32,
+        height: u32,
+        polarity: bool,
+    ) -> bool {
+        let image_matrix =
+            Matrix::new(width as f64, 0.0, 0.0, -(height as f64), 0.0, height as f64);
+
+        // Imagemask with shading pattern fill: use SoftMasked to clip shading to mask shape
+        if self.gstate.fill_shading_pattern.is_some() {
+            let shading_box = self.gstate.fill_shading_pattern.clone().unwrap();
+            let row_bytes = width.div_ceil(8);
+            let mut gray = vec![0u8; (width * height) as usize];
+            for y in 0..height {
+                for x in 0..width {
+                    let byte_idx = (y * row_bytes + x / 8) as usize;
+                    let bit_idx = 7 - (x % 8);
+                    let bit = if byte_idx < sample_data.len() {
+                        (sample_data[byte_idx] >> bit_idx) & 1
+                    } else {
+                        0
+                    };
+                    let painted = if polarity { bit == 1 } else { bit == 0 };
+                    gray[(y * width + x) as usize] = if painted { 255 } else { 0 };
+                }
+            }
+
+            let mut mask_dl = DisplayList::new();
+            mask_dl.push(DisplayElement::Image {
+                sample_data: Arc::new(gray),
+                params: ImageParams {
+                    jpeg: None,
+                    width,
+                    height,
+                    color_space: ImageColorSpace::DeviceGray,
+                    bits_per_component: 8,
+                    ctm: self.gstate.ctm,
+                    image_matrix,
+                    interpolate: false,
+                    mask_color: None,
+                    alpha: 1.0,
+                    blend_mode: 0,
+                    overprint: false,
+                    overprint_mode: 0,
+                    opm_paired: false,
+                    painted_channels: 0,
+                    alpha_is_shape: false,
+                    rendering_intent: DEFAULT_RENDERING_INTENT,
+                    transfer: Default::default(),
+                },
+            });
+
+            let mut content_dl = DisplayList::new();
+            for elem in shading_box.0.elements() {
+                content_dl.push(elem.clone());
+            }
+
+            let corners = [
+                self.gstate.ctm.transform_point(0.0, 0.0),
+                self.gstate.ctm.transform_point(width as f64, 0.0),
+                self.gstate.ctm.transform_point(0.0, height as f64),
+                self.gstate.ctm.transform_point(width as f64, height as f64),
+            ];
+            let x_min = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+            let y_min = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+            let x_max = corners
+                .iter()
+                .map(|c| c.0)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let y_max = corners
+                .iter()
+                .map(|c| c.1)
+                .fold(f64::NEG_INFINITY, f64::max);
+
+            let parent_clip_bbox = self.current_clip_bbox();
+            self.display_list.push(DisplayElement::SoftMasked {
+                mask: mask_dl,
+                content: content_dl,
+                params: SoftMaskParams {
+                    subtype: SoftMaskSubtype::Luminosity,
+                    bbox: [x_min, y_min, x_max, y_max],
+                    backdrop_color: None,
+                    transfer_invert: false,
+                    has_nested_mask_scope: false,
+                    parent_clip_bbox,
+                },
+                mask_cache: Arc::new(Mutex::new(None)),
+            });
+            return true;
+        }
+
+        // OPM 1 + overprint on + CMYK all-zero fill + no pattern: "no ink" means
+        // don't paint.  Skip the ImageMask so underlying content shows through.
+        // When a pattern IS active, the pattern provides the real color and
+        // the ImageMask acts as a text stencil — it must still render.
+        // NOTE: OPM only takes effect when overprint (OP/op) is enabled.
+        if self.gstate.overprint
+            && self.gstate.overprint_mode == 1
+            && self.gstate.fill_pattern.is_none()
+            && self.gstate.fill_shading_pattern.is_none()
+            && self.gstate.fill_color.native_cmyk == Some((0.0, 0.0, 0.0, 0.0))
+        {
+            return true;
+        }
+
+        // Imagemask with tiling pattern fill: use SoftMasked to clip pattern to mask shape.
+        // The ImageMask provides the text stencil and the pattern provides the color.
+        // We emit tile images directly (composing their CTM with the pattern matrix)
+        // rather than using PatternFill, because the pattern tile covers the full page
+        // and each strip has unique image data — the tiling renderer can't handle this
+        // efficiently.
+        if self.gstate.fill_pattern.is_some() {
+            let pattern = self.gstate.fill_pattern.clone().unwrap();
+            let row_bytes = width.div_ceil(8);
+            let mut gray = vec![0u8; (width * height) as usize];
+            for y in 0..height {
+                for x in 0..width {
+                    let byte_idx = (y * row_bytes + x / 8) as usize;
+                    let bit_idx = 7 - (x % 8);
+                    let bit = if byte_idx < sample_data.len() {
+                        (sample_data[byte_idx] >> bit_idx) & 1
+                    } else {
+                        0
+                    };
+                    let painted = if polarity { bit == 1 } else { bit == 0 };
+                    gray[(y * width + x) as usize] = if painted { 255 } else { 0 };
+                }
+            }
+
+            let mut mask_dl = DisplayList::new();
+            mask_dl.push(DisplayElement::Image {
+                sample_data: Arc::new(gray),
+                params: ImageParams {
+                    jpeg: None,
+                    width,
+                    height,
+                    color_space: ImageColorSpace::DeviceGray,
+                    bits_per_component: 8,
+                    ctm: self.gstate.ctm,
+                    image_matrix,
+                    interpolate: false,
+                    mask_color: None,
+                    alpha: 1.0,
+                    blend_mode: 0,
+                    overprint: false,
+                    overprint_mode: 0,
+                    opm_paired: false,
+                    painted_channels: 0,
+                    alpha_is_shape: false,
+                    rendering_intent: DEFAULT_RENDERING_INTENT,
+                    transfer: Default::default(),
+                },
+            });
+
+            let corners = [
+                self.gstate.ctm.transform_point(0.0, 0.0),
+                self.gstate.ctm.transform_point(width as f64, 0.0),
+                self.gstate.ctm.transform_point(0.0, height as f64),
+                self.gstate.ctm.transform_point(width as f64, height as f64),
+            ];
+            let x_min = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+            let y_min = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+            let x_max = corners
+                .iter()
+                .map(|c| c.0)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let y_max = corners
+                .iter()
+                .map(|c| c.1)
+                .fold(f64::NEG_INFINITY, f64::max);
+
+            // Emit tile images directly as content, composing their CTM with
+            // the pattern matrix to place them in device space.
+            let pm = &pattern.pattern_matrix;
+            let mut content_dl = DisplayList::new();
+            for elem in pattern.tile.elements() {
+                if let DisplayElement::Image {
+                    sample_data: sd,
+                    params: ip,
+                } = elem
+                {
+                    let dev_ctm = pm.multiply(&ip.ctm);
+                    content_dl.push(DisplayElement::Image {
+                        sample_data: sd.clone(),
+                        params: ImageParams {
+                            ctm: dev_ctm,
+                            ..ip.clone()
+                        },
+                    });
+                }
+            }
+
+            let parent_clip_bbox = self.current_clip_bbox();
+            self.display_list.push(DisplayElement::SoftMasked {
+                mask: mask_dl,
+                content: content_dl,
+                params: SoftMaskParams {
+                    subtype: SoftMaskSubtype::Luminosity,
+                    bbox: [x_min, y_min, x_max, y_max],
+                    backdrop_color: None,
+                    transfer_invert: false,
+                    has_nested_mask_scope: false,
+                    parent_clip_bbox,
+                },
+                mask_cache: Arc::new(Mutex::new(None)),
+            });
+            return true;
+        }
+        false
+    }
+
     /// Emit a display element from a cached image, applying current graphics state.
     /// The cache already contains pre-downscaled data when applicable.
     fn emit_cached_image(&mut self, cached: CachedImage) -> Result<(), PdfError> {
@@ -6498,11 +6524,24 @@ impl<'a> ContentInterpreter<'a> {
 
         let image_matrix =
             Matrix::new(width as f64, 0.0, 0.0, -(height as f64), 0.0, height as f64);
+        // An image mask paints the colour current at this paint, not at the
+        // one that cached it.
+        let (color_space, painted_channels) = match cached.color_space {
+            ImageColorSpace::Mask { polarity, .. } => (
+                ImageColorSpace::Mask {
+                    color: self.gstate.fill_color.clone(),
+                    polarity,
+                    spot_color: self.gstate.fill_spot_color.clone(),
+                },
+                self.gstate.fill_painted_channels,
+            ),
+            cs => (cs, cached.painted_channels),
+        };
         let image_params = ImageParams {
             jpeg: None,
             width,
             height,
-            color_space: cached.color_space,
+            color_space,
             bits_per_component: cached.bits_per_component,
             ctm: self.gstate.ctm,
             image_matrix,
@@ -6513,7 +6552,7 @@ impl<'a> ContentInterpreter<'a> {
             overprint: self.gstate.overprint,
             overprint_mode: self.gstate.overprint_mode,
             opm_paired: self.gstate.opm_paired,
-            painted_channels: cached.painted_channels,
+            painted_channels,
             alpha_is_shape: self.gstate.alpha_is_shape,
             rendering_intent: cached.rendering_intent,
             transfer: self.gstate.transfer.clone(),

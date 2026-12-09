@@ -20,6 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A PDF image mask drawn more than once takes the colour of each
+  drawing.** The reader keeps an image it has decoded for reuse, and for
+  a stencil mask it kept the fill of the first drawing too: a mask drawn
+  again after `k` or `scn` showed the first colour, one drawn again with
+  a pattern or shading fill showed a flat colour, and one drawn again
+  in overprint mode 1 with no ink painted anyway. The Ghent Workgroup's
+  GWG 2.0 patch draws one mask in a spot colour and then in CMYK.
+
 - **Japanese text in Adobe Illustrator EPS files is drawn.** Illustrator
   embeds a CID font's glyphs one by one in `GlyphDirectory`, adding
   more as the document needs them, and stet looked for glyphs only in
