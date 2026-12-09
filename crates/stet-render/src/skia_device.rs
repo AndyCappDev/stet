@@ -12590,11 +12590,20 @@ fn render_banded_to_sink(
     } else {
         None
     };
+    // The CMY pass and the spot passes write only the plates a paint
+    // overprints; the K pass has one plate.
     let preps: Vec<BandPrep<'_>> = match &planes {
-        Some(p) => vec![
+        Some(p) => [
             BandPrep::with_plane(&p.cmy, dpi, icc_cache, layer_set, true),
             BandPrep::new(&p.k, dpi, icc_cache, layer_set),
-        ],
+        ]
+        .into_iter()
+        .chain(
+            p.spots
+                .iter()
+                .map(|s| BandPrep::with_plane(s, dpi, icc_cache, layer_set, true)),
+        )
+        .collect(),
         None => vec![BandPrep::new(list, dpi, icc_cache, layer_set)],
     };
 
@@ -12612,18 +12621,23 @@ fn render_banded_to_sink(
         let band_offset = y_start - y_start.saturating_sub(BAND_OVERLAP);
         let start_byte = band_offset as usize * row_bytes;
         let total_bytes = actual_h as usize * row_bytes;
-        if let [cmy, k] = &preps[..] {
-            let a = cmy.render_band(
-                page_w, page_h, band_h, band_idx, dpi, icc_ref, no_aa, layer_set,
-            );
-            let b = k.render_band(
-                page_w, page_h, band_h, band_idx, dpi, icc_ref, no_aa, layer_set,
-            );
+        if let Some(planes) = &planes {
+            let passes: Vec<Pixmap> = preps
+                .iter()
+                .map(|prep| {
+                    prep.render_band(
+                        page_w, page_h, band_h, band_idx, dpi, icc_ref, no_aa, layer_set,
+                    )
+                })
+                .collect();
             let range = start_byte..start_byte + total_bytes;
+            let rows: Vec<&[u8]> = passes.iter().map(|p| &p.data()[range.clone()]).collect();
             let mut out = vec![0u8; total_bytes];
             cmyk_blend::merge(
-                &a.data()[range.clone()],
-                &b.data()[range],
+                rows[0],
+                rows[1],
+                &rows[2..],
+                &planes.equivalents,
                 &mut out,
                 icc_ref,
                 page_background,
