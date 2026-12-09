@@ -30,6 +30,14 @@
 //! ([`RenderContext::write_mask`]): a channel left out keeps its ink while
 //! the paint composites alpha.
 //!
+//! Overprint mode 1 applies to the current colour alone (§11.7.4.5): to
+//! fills, strokes and stencil masks in DeviceCMYK, not to the sampled or
+//! computed colours of images and shadings. An overprinting image or
+//! shading writes every process plate, zero samples included, or the
+//! plates its Separation or DeviceN colorants name, as Ghostscript does.
+//! The shading renderers write every channel, so a shading masked on a
+//! pass is drawn on a layer of its own and composited through the mask.
+//!
 //! On a page where something overprints, each spot colorant the page
 //! paints is a plate of its own, as on press:
 //! three to a further pass, in the channels of which a paint has the
@@ -376,6 +384,22 @@ fn shading_names(cs: &ShadingColorSpace) -> Option<&[Vec<u8>]> {
     }
 }
 
+/// The names an image's Separation or DeviceN space paints, directly or
+/// under Indexed.
+fn image_names(cs: &ImageColorSpace) -> Option<&[Vec<u8>]> {
+    match cs {
+        ImageColorSpace::Separation { name, .. } => Some(std::slice::from_ref(name)),
+        ImageColorSpace::DeviceN { names, .. } => Some(names),
+        ImageColorSpace::Indexed { base, .. } => image_names(base),
+        _ => None,
+    }
+}
+
+/// Whether a colour space names only `None`, which paints nothing.
+fn names_none(names: Option<&[Vec<u8>]>) -> bool {
+    names.is_some_and(|names| names.iter().all(|n| n.as_slice() == b"None"))
+}
+
 /// Whether a colorant is a spot ink: not a process plate, `All` or `None`.
 fn is_spot(name: &[u8]) -> bool {
     !matches!(
@@ -533,9 +557,7 @@ impl Splitter<'_> {
         source: Option<Source<'_>>,
         op: Overprint,
     ) -> Option<Paint> {
-        if let Some(names) = spot.and_then(|s| spot_names(&s.color_space))
-            && names.iter().all(|n| n.as_slice() == b"None")
-        {
+        if names_none(spot.and_then(|s| spot_names(&s.color_space))) {
             return Some(Paint {
                 ink: vec![0.0; self.plate_count()],
                 painted: 0,
@@ -560,6 +582,31 @@ impl Splitter<'_> {
             self.all_plates()
         };
         Some(Paint { ink, painted })
+    }
+
+    /// The plates an image or a shading writes. Overprint mode 1 applies
+    /// to neither, its colours being sampled or computed (ISO 32000-1
+    /// §11.7.4.5), so with overprint a Separation or DeviceN one writes
+    /// the plates it names, zero tints included, and any other the four
+    /// process plates, as Ghostscript has it. Without overprint either
+    /// writes every plate; naming only `None`, none.
+    fn sampled_painted(&self, names: Option<&[Vec<u8>]>, overprint: bool) -> Option<Plates> {
+        if names_none(names) {
+            return Some(0);
+        }
+        if !overprint {
+            return Some(self.all_plates());
+        }
+        Some(match names.filter(|_| self.plates) {
+            Some(names) => names.iter().try_fold(0, |plates, name| {
+                Some(match self.target(name)? {
+                    Target::Plate(i) => plates | 1 << i,
+                    Target::All => self.all_plates(),
+                    Target::Nowhere => plates,
+                })
+            })?,
+            None => Plates::from(CMYK_ALL),
+        })
     }
 
     /// A shading colour's ink: by colorant name in a Separation or DeviceN
@@ -922,9 +969,13 @@ impl Splitter<'_> {
                 params,
             } => self.image(sample_data, params),
             E::AxialShading { params } => {
-                if params.overprint || params.transfer.has_functions() {
+                if params.transfer.has_functions() {
                     return None;
                 }
+                let painted = self.sampled_painted(
+                    shading_names(&params.color_space),
+                    params.overprint && params.blend_mode == 0,
+                )?;
                 let stops = self.stops(
                     &params.color_stops,
                     &params.color_space,
@@ -936,6 +987,8 @@ impl Splitter<'_> {
                             color_stops: Arc::clone(&stops[p]),
                             color_space: ShadingColorSpace::DeviceRGB,
                             spot_tint_blend: false,
+                            overprint: false,
+                            painted_channels: self.pass_mask(painted, p)?,
                             blend_mode: self.pass_blend(params.blend_mode, p),
                             ..params.clone()
                         },
@@ -943,9 +996,13 @@ impl Splitter<'_> {
                 })
             }
             E::RadialShading { params } => {
-                if params.overprint || params.transfer.has_functions() {
+                if params.transfer.has_functions() {
                     return None;
                 }
+                let painted = self.sampled_painted(
+                    shading_names(&params.color_space),
+                    params.overprint && params.blend_mode == 0,
+                )?;
                 let stops = self.stops(
                     &params.color_stops,
                     &params.color_space,
@@ -957,6 +1014,8 @@ impl Splitter<'_> {
                             color_stops: Arc::clone(&stops[p]),
                             color_space: ShadingColorSpace::DeviceRGB,
                             spot_tint_blend: false,
+                            overprint: false,
+                            painted_channels: self.pass_mask(painted, p)?,
                             blend_mode: self.pass_blend(params.blend_mode, p),
                             ..params.clone()
                         },
@@ -964,9 +1023,13 @@ impl Splitter<'_> {
                 })
             }
             E::MeshShading { params } => {
-                if params.overprint || params.transfer.has_functions() {
+                if params.transfer.has_functions() {
                     return None;
                 }
+                let painted = self.sampled_painted(
+                    shading_names(&params.color_space),
+                    params.overprint && params.blend_mode == 0,
+                )?;
                 let mut passes: Vec<MeshShadingParams> = (0..self.pass_count())
                     .map(|p| MeshShadingParams {
                         color_space: ShadingColorSpace::DeviceRGB,
@@ -1008,14 +1071,27 @@ impl Splitter<'_> {
                 Some(
                     passes
                         .into_iter()
-                        .map(|params| Some(E::MeshShading { params }))
+                        .enumerate()
+                        .map(|(p, params)| {
+                            Some(E::MeshShading {
+                                params: MeshShadingParams {
+                                    overprint: false,
+                                    painted_channels: self.pass_mask(painted, p)?,
+                                    ..params
+                                },
+                            })
+                        })
                         .collect(),
                 )
             }
             E::PatchShading { params } => {
-                if params.overprint || params.transfer.has_functions() {
+                if params.transfer.has_functions() {
                     return None;
                 }
+                let painted = self.sampled_painted(
+                    shading_names(&params.color_space),
+                    params.overprint && params.blend_mode == 0,
+                )?;
                 let mut passes: Vec<PatchShadingParams> = (0..self.pass_count())
                     .map(|p| PatchShadingParams {
                         color_space: ShadingColorSpace::DeviceRGB,
@@ -1052,7 +1128,16 @@ impl Splitter<'_> {
                 Some(
                     passes
                         .into_iter()
-                        .map(|params| Some(E::PatchShading { params }))
+                        .enumerate()
+                        .map(|(p, params)| {
+                            Some(E::PatchShading {
+                                params: PatchShadingParams {
+                                    overprint: false,
+                                    painted_channels: self.pass_mask(painted, p)?,
+                                    ..params
+                                },
+                            })
+                        })
                         .collect(),
                 )
             }
@@ -1214,7 +1299,7 @@ impl Splitter<'_> {
                     overprint: params.overprint,
                     blend_mode: params.blend_mode,
                     painted_channels: params.painted_channels,
-                    is_device_cmyk: false,
+                    is_device_cmyk: params.is_device_cmyk,
                     overprint_mode: params.overprint_mode,
                 },
             )?;
@@ -1235,8 +1320,19 @@ impl Splitter<'_> {
                 })
             });
         }
-        if params.overprint || params.bits_per_component != 8 {
+        if params.bits_per_component != 8 {
             return None;
+        }
+        let painted = self.sampled_painted(
+            image_names(&params.color_space),
+            params.overprint && params.blend_mode == 0,
+        )?;
+        // Each pass's write mask, `None` for a pass the image leaves alone.
+        let masks: Vec<Option<u8>> = (0..self.pass_count())
+            .map(|p| self.pass_mask(painted, p))
+            .collect();
+        if masks.iter().all(Option::is_none) {
+            return Some(masks.iter().map(|_| None).collect());
         }
         let samples = params.samples(sample_data)?;
         let w = params.width as usize;
@@ -1297,7 +1393,8 @@ impl Splitter<'_> {
         let pass_count = self.pass_count();
         let pass_plates: Vec<[Option<usize>; 3]> =
             (0..pass_count).map(|p| self.pass_plates(p)).collect();
-        let mut passes = vec![vec![0u8; n * 4]; pass_count];
+        let mut passes: Vec<Option<Vec<u8>>> =
+            masks.iter().map(|m| m.map(|_| vec![0u8; n * 4])).collect();
         let mut ink = vec![0u8; self.plate_count()];
         for row in 0..h {
             for col in 0..w {
@@ -1348,6 +1445,7 @@ impl Splitter<'_> {
                     ink[..4].copy_from_slice(&process);
                 }
                 for (pass, plates) in passes.iter_mut().zip(&pass_plates) {
+                    let Some(pass) = pass else { continue };
                     let px = &mut pass[i * 4..i * 4 + 4];
                     for (v, plate) in px.iter_mut().zip(plates) {
                         *v = 255 - plate.map_or(0, |p| ink[p]);
@@ -1362,13 +1460,13 @@ impl Splitter<'_> {
                 .enumerate()
                 .map(|(p, data)| {
                     Some(E::Image {
-                        sample_data: Arc::new(data),
+                        sample_data: Arc::new(data?),
                         params: ImageParams {
                             color_space: ImageColorSpace::PreconvertedRGBA,
                             bits_per_component: 8,
                             mask_color: None,
                             overprint: false,
-                            painted_channels: 0,
+                            painted_channels: masks[p]?,
                             jpeg: None,
                             blend_mode: self.pass_blend(params.blend_mode, p),
                             ..params.clone()
@@ -2077,6 +2175,242 @@ mod tests {
             ]),
             [51 + 20, 51 + 31, 51, 51],
             "All at .2 on the process plates and on spot A",
+        );
+    }
+
+    /// An image of one sample over the whole page.
+    fn image(
+        color_space: ImageColorSpace,
+        bits_per_component: u8,
+        sample: Vec<u8>,
+        overprint: bool,
+        overprint_mode: i32,
+        is_device_cmyk: bool,
+    ) -> DisplayElement {
+        let s = SIZE as f64;
+        DisplayElement::Image {
+            sample_data: Arc::new(sample),
+            params: ImageParams {
+                width: 1,
+                height: 1,
+                color_space,
+                bits_per_component,
+                ctm: Matrix::new(s, 0.0, 0.0, s, 0.0, 0.0),
+                image_matrix: Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 1.0),
+                interpolate: false,
+                mask_color: None,
+                alpha: 1.0,
+                blend_mode: 0,
+                overprint,
+                overprint_mode,
+                opm_paired: false,
+                painted_channels: CMYK_ALL,
+                is_device_cmyk,
+                alpha_is_shape: false,
+                rendering_intent: 0,
+                transfer: Default::default(),
+                jpeg: None,
+            },
+        }
+    }
+
+    /// A DeviceCMYK image of one sample, `cmyk`.
+    fn cmyk_image(cmyk: [f64; 4], overprint: bool, overprint_mode: i32) -> DisplayElement {
+        let sample = cmyk.map(|v| (v * 255.0).round() as u8).to_vec();
+        image(
+            ImageColorSpace::DeviceCMYK,
+            8,
+            sample,
+            overprint,
+            overprint_mode,
+            false,
+        )
+    }
+
+    /// An axial shading of one colour over the whole page.
+    fn axial(space: ShadingColorSpace, stop: ColorStop, overprint: bool) -> DisplayElement {
+        DisplayElement::AxialShading {
+            params: AxialShadingParams {
+                x0: 0.0,
+                y0: 0.0,
+                x1: SIZE as f64,
+                y1: 0.0,
+                color_stops: vec![
+                    stop.clone(),
+                    ColorStop {
+                        position: 1.0,
+                        ..stop
+                    },
+                ]
+                .into(),
+                extend_start: true,
+                extend_end: true,
+                ctm: Matrix::identity(),
+                bbox: None,
+                color_space: space,
+                overprint,
+                overprint_mode: 1,
+                painted_channels: 0,
+                alpha: 1.0,
+                blend_mode: 0,
+                alpha_is_shape: false,
+                spot_tint_blend: false,
+                rendering_intent: 0,
+                transfer: Default::default(),
+            },
+        }
+    }
+
+    /// A DeviceCMYK axial shading of one colour.
+    fn cmyk_axial(cmyk: [f64; 4], overprint: bool) -> DisplayElement {
+        let [c, m, y, k] = cmyk;
+        let stop = ColorStop {
+            position: 0.0,
+            color: DeviceColor::from_cmyk(c, m, y, k),
+            raw_components: cmyk.to_vec(),
+            source_components: Vec::new(),
+        };
+        axial(ShadingColorSpace::DeviceCMYK, stop, overprint)
+    }
+
+    /// An axial shading of spot `name` at one tint, its tint transform
+    /// running linearly from no ink to `alt`.
+    fn sep_axial(name: &str, alt: [f32; 4], tint: f64, overprint: bool) -> DisplayElement {
+        let alt = alt.map(f64::from);
+        let at = alt.map(|v| v * tint);
+        let stop = ColorStop {
+            position: 0.0,
+            color: DeviceColor::from_cmyk(at[0], at[1], at[2], at[3]),
+            raw_components: at.to_vec(),
+            source_components: vec![tint],
+        };
+        let space = ShadingColorSpace::Separation {
+            name: name.as_bytes().to_vec(),
+            alternate: SimpleColorSpace::DeviceCMYK,
+            tint_function: SpotTintFunction {
+                input_dim: 1,
+                samples_per_dim: 2,
+                cmyk_samples: Arc::new([[0.0; 4], alt].concat()),
+            },
+        };
+        axial(space, stop, overprint)
+    }
+
+    /// Overprint mode 1 leaves sampled colour alone: an overprinting
+    /// DeviceCMYK image writes all four process plates, zero samples
+    /// included, and keeps a spot under it (Ghostscript's probe, and ISO
+    /// 32000-1 §11.7.4.5).
+    #[test]
+    fn an_overprinting_image_writes_the_process_plates() {
+        assert_ink(
+            page_ink(vec![
+                cmyk(0.0, 0.0, 0.5, 0.0, false, 0),
+                cmyk_image([0.5, 0.0, 0.0, 0.0], true, 1),
+            ]),
+            [128, 0, 0, 0],
+            "cyan image over yellow, OPM 1",
+        );
+        assert_ink(
+            page_ink(vec![
+                sep("A", SPOT_A, 1.0, false),
+                cmyk_image([0.5, 0.0, 0.0, 0.0], true, 1),
+            ]),
+            [128 + 102, 153, 0, 0],
+            "cyan image over spot A",
+        );
+        assert_ink(
+            page_ink(vec![
+                cmyk(0.0, 0.0, 0.5, 0.0, false, 0),
+                sep("A", SPOT_A, 1.0, true),
+                cmyk_image([0.0; 4], true, 1),
+            ]),
+            [102, 153, 0, 0],
+            "a zero image clears the yellow and keeps spot A",
+        );
+    }
+
+    /// A stencil mask paints the current colour, so a CMYK one follows
+    /// overprint mode 1 as a fill does.
+    #[test]
+    fn a_cmyk_image_mask_follows_overprint_mode() {
+        let mask = |opm| {
+            image(
+                ImageColorSpace::Mask {
+                    color: DeviceColor::from_cmyk(0.5, 0.0, 0.0, 0.0),
+                    polarity: false,
+                    spot_color: None,
+                },
+                1,
+                vec![0],
+                true,
+                opm,
+                true,
+            )
+        };
+        assert_ink(
+            page_ink(vec![cmyk(0.0, 0.0, 0.5, 0.0, false, 0), mask(1)]),
+            [128, 0, 128, 0],
+            "cyan mask over yellow, OPM 1",
+        );
+        assert_ink(
+            page_ink(vec![cmyk(0.0, 0.0, 0.5, 0.0, false, 0), mask(0)]),
+            [128, 0, 0, 0],
+            "cyan mask over yellow, OPM 0",
+        );
+    }
+
+    /// An overprinting spot shading writes its own plate alone and leaves
+    /// the process passes out; a process one writes all four process
+    /// plates whatever its overprint mode, and keeps a spot.
+    #[test]
+    fn an_overprinting_shading_writes_the_plates_it_names() {
+        let icc = IccCache::new();
+        let page = || {
+            vec![
+                cmyk(0.5, 0.0, 0.0, 0.0, false, 0),
+                sep("A", SPOT_A, 1.0, true),
+                sep_axial("B", SPOT_B, 1.0, true),
+            ]
+        };
+        let planes = split(&list(page()), &icc).expect("the page splits");
+        assert_eq!(planes.cmy.elements().len(), 1, "no shading on the CMY pass");
+        assert_eq!(planes.k.elements().len(), 1, "no shading on the K pass");
+        let [_, _, DisplayElement::AxialShading { params }] = planes.spots[0].elements() else {
+            panic!("the shading is on the spots' pass");
+        };
+        // Spot A is the pass's first channel, B its second, and the third
+        // carries no plate.
+        assert_eq!(params.painted_channels, CMYK_M | CMYK_Y, "it leaves spot A");
+
+        assert_ink(
+            page_ink(page()),
+            [128 + 102, 153 + 77, 128, 0],
+            "spot B shading over spot A over cyan",
+        );
+        assert_ink(
+            page_ink(vec![
+                overprinting(),
+                cmyk(0.5, 0.0, 0.0, 0.0, false, 0),
+                sep_axial("B", SPOT_B, 1.0, false),
+            ]),
+            [0, 77, 128, 0],
+            "spot B shading knocking out cyan",
+        );
+        assert_ink(
+            page_ink(vec![
+                cmyk(0.0, 0.0, 0.5, 0.0, false, 0),
+                cmyk_axial([0.5, 0.0, 0.0, 0.0], true),
+            ]),
+            [128, 0, 0, 0],
+            "cyan shading over yellow, OPM 1",
+        );
+        assert_ink(
+            page_ink(vec![
+                sep("A", SPOT_A, 1.0, true),
+                cmyk_axial([0.0, 0.0, 0.5, 0.0], true),
+            ]),
+            [102, 153, 128, 0],
+            "yellow shading over spot A",
         );
     }
 }

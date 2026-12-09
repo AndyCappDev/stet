@@ -94,6 +94,7 @@ share the sample buffer without copying.
 | `overprint_mode` | `i32` | OPM (0 or 1) |
 | `opm_paired` | `bool` | Strict OPM-1 flag (see `FillParams`) |
 | `painted_channels` | `u8` | CMYK channel bitmask for overprint |
+| `is_device_cmyk` | `bool` | True for a stencil mask (`ImageColorSpace::Mask`) whose fill colour is DeviceCMYK/ICCBased(4): it paints the current colour, so OPM 1 applies as to a fill. False for every other image, whose sampled colours OPM 1 leaves alone |
 | `alpha_is_shape` | `bool` | Alpha-is-shape (PDF `AIS`) |
 | `rendering_intent` | `u8` | Intent for converting the image's colours (see "Rendering intent") |
 | `transfer` | `TransferState` | Transfer function in force, applied after conversion to RGB (see "Print Production State") |

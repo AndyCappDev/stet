@@ -503,6 +503,7 @@ fn handle_function_based(
             overprint_mode: 0,
             opm_paired: false,
             painted_channels: 0,
+            is_device_cmyk: false,
             alpha_is_shape: false,
             rendering_intent: gstate.rendering_intent,
             transfer: gstate.transfer.clone(),

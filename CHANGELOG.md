@@ -17,6 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every blend mode and with anti-aliasing. The default writes all three, so drawing is unchanged.
   Code that builds either struct field by field needs the new field or
   `..Default::default()`.
+- **`ImageParams` says whether a stencil mask paints a CMYK colour.**
+  The new `is_device_cmyk` field is true for an `ImageColorSpace::Mask`
+  image whose fill colour is DeviceCMYK or ICCBased CMYK, as
+  `FillParams::is_device_cmyk` is for a fill: a mask paints the current
+  colour, so overprint mode 1 applies to it, and to no other image. The
+  PDF reader sets it; the PostScript interpreter, which does not carry
+  overprint on images, leaves it false. Code that builds `ImageParams`
+  field by field needs the new field.
 
 ### Fixed
 

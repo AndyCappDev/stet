@@ -915,6 +915,12 @@ pub struct ImageParams {
     /// See FillParams::opm_paired.
     pub opm_paired: bool,
     pub painted_channels: u8,
+    /// True when the image is a stencil mask ([`ImageColorSpace::Mask`])
+    /// whose fill colour is DeviceCMYK or ICCBased(4): it paints the
+    /// current colour, so overprint mode 1 applies to it as to a fill
+    /// (ISO 32000-1 §11.7.4.5). False for any other image, whose colours
+    /// are sampled and which overprint mode 1 leaves alone.
+    pub is_device_cmyk: bool,
     /// PDF `AIS` (alpha-is-shape). Default false.
     pub alpha_is_shape: bool,
     /// Rendering intent that selects which `A2B*`/`B2A*` table the source
@@ -1417,6 +1423,7 @@ impl Default for ImageParams {
             overprint_mode: 0,
             opm_paired: false,
             painted_channels: 0,
+            is_device_cmyk: false,
             alpha_is_shape: false,
             rendering_intent: crate::rendering_intent::RELATIVE_COLORIMETRIC,
             transfer: TransferState::default(),

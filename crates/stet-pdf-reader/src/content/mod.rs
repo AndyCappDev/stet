@@ -5505,6 +5505,8 @@ impl<'a> ContentInterpreter<'a> {
             })
             .unwrap_or(false);
 
+        let is_device_cmyk =
+            matches!(color_space, ImageColorSpace::Mask { .. }) && self.gstate.fill_is_device_cmyk;
         let params = ImageParams {
             jpeg: None,
             width,
@@ -5521,6 +5523,7 @@ impl<'a> ContentInterpreter<'a> {
             overprint_mode: self.gstate.overprint_mode,
             opm_paired: self.gstate.opm_paired,
             painted_channels,
+            is_device_cmyk,
             alpha_is_shape: self.gstate.alpha_is_shape,
             rendering_intent,
             transfer: self.gstate.transfer.clone(),
@@ -6216,6 +6219,7 @@ impl<'a> ContentInterpreter<'a> {
                     overprint_mode: 0,
                     opm_paired: false,
                     painted_channels: 0,
+                    is_device_cmyk: false,
                     alpha_is_shape: false,
                     rendering_intent: DEFAULT_RENDERING_INTENT,
                     transfer: Default::default(),
@@ -6347,6 +6351,7 @@ impl<'a> ContentInterpreter<'a> {
                     overprint_mode: 0,
                     opm_paired: false,
                     painted_channels: 0,
+                    is_device_cmyk: false,
                     alpha_is_shape: false,
                     rendering_intent: DEFAULT_RENDERING_INTENT,
                     transfer: Default::default(),
@@ -6449,6 +6454,7 @@ impl<'a> ContentInterpreter<'a> {
                     overprint_mode: 0,
                     opm_paired: false,
                     painted_channels: 0,
+                    is_device_cmyk: false,
                     alpha_is_shape: false,
                     rendering_intent: DEFAULT_RENDERING_INTENT,
                     transfer: Default::default(),
@@ -6526,7 +6532,7 @@ impl<'a> ContentInterpreter<'a> {
             Matrix::new(width as f64, 0.0, 0.0, -(height as f64), 0.0, height as f64);
         // An image mask paints the colour current at this paint, not at the
         // one that cached it.
-        let (color_space, painted_channels) = match cached.color_space {
+        let (color_space, painted_channels, is_device_cmyk) = match cached.color_space {
             ImageColorSpace::Mask { polarity, .. } => (
                 ImageColorSpace::Mask {
                     color: self.gstate.fill_color.clone(),
@@ -6534,8 +6540,9 @@ impl<'a> ContentInterpreter<'a> {
                     spot_color: self.gstate.fill_spot_color.clone(),
                 },
                 self.gstate.fill_painted_channels,
+                self.gstate.fill_is_device_cmyk,
             ),
-            cs => (cs, cached.painted_channels),
+            cs => (cs, cached.painted_channels, false),
         };
         let image_params = ImageParams {
             jpeg: None,
@@ -6553,6 +6560,7 @@ impl<'a> ContentInterpreter<'a> {
             overprint_mode: self.gstate.overprint_mode,
             opm_paired: self.gstate.opm_paired,
             painted_channels,
+            is_device_cmyk,
             alpha_is_shape: self.gstate.alpha_is_shape,
             rendering_intent: cached.rendering_intent,
             transfer: self.gstate.transfer.clone(),
@@ -6584,6 +6592,7 @@ impl<'a> ContentInterpreter<'a> {
                     overprint_mode: 0,
                     opm_paired: false,
                     painted_channels: 0,
+                    is_device_cmyk: false,
                     alpha_is_shape: false,
                     rendering_intent: DEFAULT_RENDERING_INTENT,
                     transfer: Default::default(),
@@ -7744,6 +7753,7 @@ impl<'a> ContentInterpreter<'a> {
                     overprint_mode: 0,
                     opm_paired: false,
                     painted_channels: 0,
+                    is_device_cmyk: false,
                     alpha_is_shape: false,
                     rendering_intent: DEFAULT_RENDERING_INTENT,
                     transfer: Default::default(),
@@ -7815,6 +7825,7 @@ impl<'a> ContentInterpreter<'a> {
                     overprint_mode: self.gstate.overprint_mode,
                     opm_paired: self.gstate.opm_paired,
                     painted_channels: self.gstate.fill_painted_channels,
+                    is_device_cmyk: self.gstate.fill_is_device_cmyk,
                     alpha_is_shape: self.gstate.alpha_is_shape,
                     rendering_intent: image_intent,
                     transfer: self.gstate.transfer.clone(),

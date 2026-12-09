@@ -486,6 +486,7 @@ fn build_type1_shading(
             overprint_mode: 0,
             opm_paired: false,
             painted_channels: 0,
+            is_device_cmyk: false,
             alpha_is_shape: gs_alpha_is_shape,
             rendering_intent: gs_rendering_intent,
             transfer: gs_transfer,

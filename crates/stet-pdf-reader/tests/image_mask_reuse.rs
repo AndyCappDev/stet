@@ -58,16 +58,18 @@ fn page(content: &str) -> DisplayList {
     doc.render_page(0, 72.0).expect("page renders")
 }
 
-/// Each paint of the mask, in order: its colour as RGB, or `None` for a
-/// paint drawn through a soft mask (a pattern fill).
-fn paints(list: &DisplayList) -> Vec<Option<[f64; 3]>> {
+/// Each paint of the mask, in order: its colour as RGB and whether it is
+/// DeviceCMYK, or `None` for a paint drawn through a soft mask (a pattern
+/// fill).
+fn paints(list: &DisplayList) -> Vec<Option<([f64; 3], bool)>> {
     list.elements()
         .iter()
         .filter_map(|e| match e {
             DisplayElement::Image { params, .. } => match &params.color_space {
-                ImageColorSpace::Mask { color, .. } => Some(Some(
+                ImageColorSpace::Mask { color, .. } => Some(Some((
                     [color.r, color.g, color.b].map(|v| (v * 100.0).round() / 100.0),
-                )),
+                    params.is_device_cmyk,
+                ))),
                 _ => None,
             },
             DisplayElement::SoftMasked { .. } => Some(None),
@@ -84,10 +86,10 @@ fn each_paint_of_a_mask_takes_its_own_colour() {
     assert_eq!(
         drawn,
         [
-            Some([1.0, 0.0, 0.0]),
-            Some([0.0, 0.0, 1.0]),
+            Some(([1.0, 0.0, 0.0], false)),
+            Some(([0.0, 0.0, 1.0], false)),
             // Full black through the CMYK profile.
-            Some([0.14, 0.12, 0.13]),
+            Some(([0.14, 0.12, 0.13], true)),
         ]
     );
 }
@@ -95,7 +97,7 @@ fn each_paint_of_a_mask_takes_its_own_colour() {
 #[test]
 fn a_reused_mask_takes_a_pattern_fill() {
     let drawn = paints(&page("q 1 0 0 rg /M Do Q q /Pattern cs /P scn /M Do Q"));
-    assert_eq!(drawn, [Some([1.0, 0.0, 0.0]), None]);
+    assert_eq!(drawn, [Some(([1.0, 0.0, 0.0], false)), None]);
 }
 
 #[test]
@@ -103,5 +105,11 @@ fn a_reused_mask_with_no_ink_in_overprint_mode_1_paints_nothing() {
     let drawn = paints(&page(
         "q 1 0 0 rg /M Do Q q /OP gs 0 0 0 0 k /M Do Q q 0 0 1 rg /M Do Q",
     ));
-    assert_eq!(drawn, [Some([1.0, 0.0, 0.0]), Some([0.0, 0.0, 1.0])]);
+    assert_eq!(
+        drawn,
+        [
+            Some(([1.0, 0.0, 0.0], false)),
+            Some(([0.0, 0.0, 1.0], false))
+        ]
+    );
 }

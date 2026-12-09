@@ -5097,6 +5097,138 @@ fn stroke_adjust_path_viewport(
     result
 }
 
+/// Draw one of the four shading elements; anything else draws nothing.
+fn render_shading(
+    pixmap: &mut Pixmap,
+    band_state: &mut BandState,
+    element: &DisplayElement,
+    ctx: &RenderContext<'_>,
+) {
+    match element {
+        DisplayElement::AxialShading { params } => {
+            let mut temp_mask = None;
+            let Some(mask_ref) = resolve_clip_mask(
+                &band_state.clip_region,
+                &mut temp_mask,
+                ctx.out_w,
+                ctx.out_h,
+            ) else {
+                return;
+            };
+            render_axial_shading(
+                pixmap,
+                params,
+                ctx.vp_x,
+                ctx.vp_y,
+                ctx.scale_x,
+                ctx.scale_y,
+                mask_ref,
+                ctx.no_aa,
+                band_state.cmyk_buffer.as_deref_mut(),
+                ctx.icc,
+                paint_transfer(
+                    &params.transfer,
+                    params.alpha,
+                    params.blend_mode,
+                    ctx.transfer_suppressed,
+                ),
+            );
+        }
+        DisplayElement::RadialShading { params } => {
+            let mut temp_mask = None;
+            let Some(mask_ref) = resolve_clip_mask(
+                &band_state.clip_region,
+                &mut temp_mask,
+                ctx.out_w,
+                ctx.out_h,
+            ) else {
+                return;
+            };
+            render_radial_shading(
+                pixmap,
+                params,
+                ctx.vp_x,
+                ctx.vp_y,
+                ctx.scale_x,
+                ctx.scale_y,
+                mask_ref,
+                ctx.no_aa,
+                band_state.cmyk_buffer.as_deref_mut(),
+                ctx.icc,
+                paint_transfer(
+                    &params.transfer,
+                    params.alpha,
+                    params.blend_mode,
+                    ctx.transfer_suppressed,
+                ),
+            );
+        }
+        DisplayElement::MeshShading { params } => {
+            let mut temp_mask = None;
+            let Some(mask_ref) = resolve_clip_mask(
+                &band_state.clip_region,
+                &mut temp_mask,
+                ctx.out_w,
+                ctx.out_h,
+            ) else {
+                return;
+            };
+            render_mesh_shading(
+                pixmap,
+                params,
+                ctx.vp_x,
+                ctx.vp_y,
+                ctx.scale_x,
+                ctx.scale_y,
+                mask_ref,
+                ctx.enclosing_clip,
+                band_state.cmyk_buffer.as_deref_mut(),
+                ctx.icc,
+                paint_transfer(
+                    &params.transfer,
+                    params.alpha,
+                    params.blend_mode,
+                    ctx.transfer_suppressed,
+                ),
+                None,
+                None,
+                ctx.mesh_crowd(),
+            );
+        }
+        DisplayElement::PatchShading { params } => {
+            let mut temp_mask = None;
+            let Some(mask_ref) = resolve_clip_mask(
+                &band_state.clip_region,
+                &mut temp_mask,
+                ctx.out_w,
+                ctx.out_h,
+            ) else {
+                return;
+            };
+            render_patch_shading(
+                pixmap,
+                params,
+                ctx.vp_x,
+                ctx.vp_y,
+                ctx.scale_x,
+                ctx.scale_y,
+                mask_ref,
+                ctx.enclosing_clip,
+                band_state.cmyk_buffer.as_deref_mut(),
+                ctx.icc,
+                paint_transfer(
+                    &params.transfer,
+                    params.alpha,
+                    params.blend_mode,
+                    ctx.transfer_suppressed,
+                ),
+                ctx.mesh_crowd(),
+            );
+        }
+        _ => {}
+    }
+}
+
 /// Process a single display list element into a pixmap using the given render context.
 ///
 /// This unified function handles both band rendering (scale=1.0) and viewport
@@ -5728,125 +5860,33 @@ fn render_element(
                 }
             }
         }
-        DisplayElement::AxialShading { params } => {
-            let mut temp_mask = None;
-            let Some(mask_ref) = resolve_clip_mask(
-                &band_state.clip_region,
-                &mut temp_mask,
-                ctx.out_w,
-                ctx.out_h,
-            ) else {
-                return;
+        DisplayElement::AxialShading { .. }
+        | DisplayElement::RadialShading { .. }
+        | DisplayElement::MeshShading { .. }
+        | DisplayElement::PatchShading { .. } => {
+            let painted_channels = match element {
+                DisplayElement::AxialShading { params } => params.painted_channels,
+                DisplayElement::RadialShading { params } => params.painted_channels,
+                DisplayElement::MeshShading { params } => params.painted_channels,
+                DisplayElement::PatchShading { params } => params.painted_channels,
+                _ => 0,
             };
-            render_axial_shading(
-                pixmap,
-                params,
-                ctx.vp_x,
-                ctx.vp_y,
-                ctx.scale_x,
-                ctx.scale_y,
-                mask_ref,
-                ctx.no_aa,
-                band_state.cmyk_buffer.as_deref_mut(),
-                ctx.icc,
-                paint_transfer(
-                    &params.transfer,
-                    params.alpha,
-                    params.blend_mode,
-                    ctx.transfer_suppressed,
-                ),
-            );
-        }
-        DisplayElement::RadialShading { params } => {
-            let mut temp_mask = None;
-            let Some(mask_ref) = resolve_clip_mask(
-                &band_state.clip_region,
-                &mut temp_mask,
-                ctx.out_w,
-                ctx.out_h,
-            ) else {
-                return;
-            };
-            render_radial_shading(
-                pixmap,
-                params,
-                ctx.vp_x,
-                ctx.vp_y,
-                ctx.scale_x,
-                ctx.scale_y,
-                mask_ref,
-                ctx.no_aa,
-                band_state.cmyk_buffer.as_deref_mut(),
-                ctx.icc,
-                paint_transfer(
-                    &params.transfer,
-                    params.alpha,
-                    params.blend_mode,
-                    ctx.transfer_suppressed,
-                ),
-            );
-        }
-        DisplayElement::MeshShading { params } => {
-            let mut temp_mask = None;
-            let Some(mask_ref) = resolve_clip_mask(
-                &band_state.clip_region,
-                &mut temp_mask,
-                ctx.out_w,
-                ctx.out_h,
-            ) else {
-                return;
-            };
-            render_mesh_shading(
-                pixmap,
-                params,
-                ctx.vp_x,
-                ctx.vp_y,
-                ctx.scale_x,
-                ctx.scale_y,
-                mask_ref,
-                ctx.enclosing_clip,
-                band_state.cmyk_buffer.as_deref_mut(),
-                ctx.icc,
-                paint_transfer(
-                    &params.transfer,
-                    params.alpha,
-                    params.blend_mode,
-                    ctx.transfer_suppressed,
-                ),
-                None,
-                None,
-                ctx.mesh_crowd(),
-            );
-        }
-        DisplayElement::PatchShading { params } => {
-            let mut temp_mask = None;
-            let Some(mask_ref) = resolve_clip_mask(
-                &band_state.clip_region,
-                &mut temp_mask,
-                ctx.out_w,
-                ctx.out_h,
-            ) else {
-                return;
-            };
-            render_patch_shading(
-                pixmap,
-                params,
-                ctx.vp_x,
-                ctx.vp_y,
-                ctx.scale_x,
-                ctx.scale_y,
-                mask_ref,
-                ctx.enclosing_clip,
-                band_state.cmyk_buffer.as_deref_mut(),
-                ctx.icc,
-                paint_transfer(
-                    &params.transfer,
-                    params.alpha,
-                    params.blend_mode,
-                    ctx.transfer_suppressed,
-                ),
-                ctx.mesh_crowd(),
-            );
+            let write_mask = ctx.write_mask(painted_channels);
+            if write_mask == [true; 3] {
+                render_shading(pixmap, band_state, element, ctx);
+            } else if let Some(mut layer) = Pixmap::new(pixmap.width(), pixmap.height()) {
+                // The shading renderers write every channel, so a shading
+                // that leaves some of a CMY pass's plates alone is drawn on
+                // a layer of its own and composited through the write mask.
+                // Overprint applies only under Normal, where drawing through
+                // a layer is the same composite.
+                render_shading(&mut layer, band_state, element, ctx);
+                let paint = stet_tiny_skia::PixmapPaint {
+                    write_mask,
+                    ..stet_tiny_skia::PixmapPaint::default()
+                };
+                pixmap.draw_pixmap(0, 0, layer.as_ref(), &paint, Transform::identity(), None);
+            }
         }
         DisplayElement::PatternFill { params } => {
             render_pattern_fill(pixmap, band_state, params, ctx);
