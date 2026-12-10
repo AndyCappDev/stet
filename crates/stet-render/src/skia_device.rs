@@ -12623,27 +12623,17 @@ fn render_banded_to_sink(
     page_background: PageBackground,
     layer_set: &LayerSet,
 ) -> Result<(), String> {
-    // A DeviceCMYK page group composites in CMYK: two complement passes,
+    // A DeviceCMYK page group composites in CMYK: complement passes,
     // merged per band (`cmyk_blend`).
-    let planes = if cmyk_blend::takes_cmyk_path(list) {
-        cmyk_blend::split(list, icc_cache)
-    } else {
-        None
-    };
-    // The CMY pass and the spot passes write only the plates a paint
-    // overprints; the K pass has one plate.
-    let preps: Vec<BandPrep<'_>> = match &planes {
-        Some(p) => [
-            BandPrep::with_plane(&p.cmy, dpi, icc_cache, layer_set, true),
-            BandPrep::new(&p.k, dpi, icc_cache, layer_set),
-        ]
-        .into_iter()
-        .chain(
-            p.spots
-                .iter()
-                .map(|s| BandPrep::with_plane(s, dpi, icc_cache, layer_set, true)),
-        )
-        .collect(),
+    let cmyk = cmyk_blend::CmykPage::new(list, Some(icc_cache));
+    let icc_cache = cmyk.as_ref().map_or(icc_cache, |c| &c.icc);
+    let preps: Vec<BandPrep<'_>> = match &cmyk {
+        Some(page) => page
+            .passes()
+            .map(|(pass, cmy_plane)| {
+                BandPrep::with_plane(pass, dpi, icc_cache, layer_set, cmy_plane)
+            })
+            .collect(),
         None => vec![BandPrep::new(list, dpi, icc_cache, layer_set)],
     };
 
@@ -12661,7 +12651,7 @@ fn render_banded_to_sink(
         let band_offset = y_start - y_start.saturating_sub(BAND_OVERLAP);
         let start_byte = band_offset as usize * row_bytes;
         let total_bytes = actual_h as usize * row_bytes;
-        if let Some(planes) = &planes {
+        if let Some(page) = &cmyk {
             let passes: Vec<Pixmap> = preps
                 .iter()
                 .map(|prep| {
@@ -12677,7 +12667,7 @@ fn render_banded_to_sink(
                 rows[0],
                 rows[1],
                 &rows[2..],
-                &planes.equivalents,
+                &page.planes.equivalents,
                 &mut out,
                 icc_ref,
                 page_background,
@@ -13568,11 +13558,21 @@ struct ViewportEpoch {
 /// Compute once per display list via [`prepare_display_list()`],
 /// reuse across all [`render_region_prepared()`] calls. This avoids
 /// three expensive traversals (bboxes, epochs, clip_seen) on every pan.
+///
+/// A page that composites in CMYK (its page group is DeviceCMYK and it has
+/// transparency) is drawn in passes. The first render splits the page into
+/// them, converting its colours with the ICC cache that render is given,
+/// and later renders reuse them. So give every render of one prepared list
+/// the same cache; the colours it converts at render time have to match
+/// the list's in any case.
 pub struct PreparedDisplayList {
     bboxes: Vec<Option<BBox2D>>,
     epochs: Vec<ViewportEpoch>,
     clip_seen: HashSet<u64>,
     clip_neighbours: ClipNeighbours,
+    /// The page's CMYK passes, split by the first render; `None` once
+    /// that render found the page does not composite in CMYK.
+    cmyk: std::sync::OnceLock<Option<PreparedCmyk>>,
 }
 
 /// Precompute display list metadata for fast viewport rendering.
@@ -13580,15 +13580,53 @@ pub struct PreparedDisplayList {
 /// Uses a conservative DPI (72.0) for hairline expansion in bounding boxes,
 /// producing safe overestimates that work at any zoom level without recomputation.
 pub fn prepare_display_list(list: &DisplayList) -> PreparedDisplayList {
-    let bboxes = precompute_full_bboxes(list, 72.0);
-    let epochs = build_viewport_epochs(list, &bboxes);
-    let clip_seen = precompute_clip_seen(list);
-    let clip_neighbours = ClipNeighbours::build(list);
-    PreparedDisplayList {
-        bboxes,
-        epochs,
-        clip_seen,
-        clip_neighbours,
+    PreparedDisplayList::build(list, PREPARED_BBOX_DPI)
+}
+
+/// The resolution [`prepare_display_list`] judges hairlines at.
+const PREPARED_BBOX_DPI: f64 = 72.0;
+
+impl PreparedDisplayList {
+    /// The metadata of `list`, with hairlines judged at `bbox_dpi`.
+    fn build(list: &DisplayList, bbox_dpi: f64) -> Self {
+        let bboxes = precompute_full_bboxes(list, bbox_dpi);
+        let epochs = build_viewport_epochs(list, &bboxes);
+        Self {
+            epochs,
+            bboxes,
+            clip_seen: precompute_clip_seen(list),
+            clip_neighbours: ClipNeighbours::build(list),
+            cmyk: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The CMYK passes of `list`, the page this was prepared from, split
+    /// with `icc` if no render has split them yet.
+    fn cmyk(&self, list: &DisplayList, icc: Option<&IccCache>) -> Option<&PreparedCmyk> {
+        self.cmyk
+            .get_or_init(|| PreparedCmyk::new(list, icc, PREPARED_BBOX_DPI))
+            .as_ref()
+    }
+}
+
+/// A page that composites in CMYK, split into its passes, each prepared
+/// for viewport rendering.
+struct PreparedCmyk {
+    page: cmyk_blend::CmykPage,
+    /// One per pass, in the order of [`cmyk_blend::CmykPage::passes`].
+    passes: Vec<PreparedDisplayList>,
+}
+
+impl PreparedCmyk {
+    /// The passes of `list`, or `None` when it is drawn once
+    /// ([`cmyk_blend::CmykPage::new`]).
+    fn new(list: &DisplayList, icc: Option<&IccCache>, bbox_dpi: f64) -> Option<Self> {
+        let page = cmyk_blend::CmykPage::new(list, icc)?;
+        let passes = page
+            .passes()
+            .map(|(pass, _)| PreparedDisplayList::build(pass, bbox_dpi))
+            .collect();
+        Some(Self { page, passes })
     }
 }
 
@@ -14216,26 +14254,82 @@ fn render_region_prepared_inner(
 
     let scale_x = pixel_w as f64 / vp_w;
     let scale_y = pixel_h as f64 / vp_h;
-    let effective_dpi = dpi * scale_x;
+    // The pixmap has the banded page renderer's overlap rows below the
+    // region (see `RegionRows::height`).
+    let rows = RegionRows {
+        vp_x,
+        vp_y,
+        vp_x_max: vp_x + vp_w,
+        cull_y: (vp_y, vp_y + vp_h),
+        scale_x,
+        scale_y,
+        width: pixel_w,
+        height: pixel_h + 2 * BAND_OVERLAP,
+        effective_dpi: dpi * scale_x,
+    };
+    render_viewport_pixels(
+        list,
+        prepared,
+        prepared.cmyk(list, icc),
+        &rows,
+        0..pixel_h as usize,
+        icc,
+        image_cache,
+        no_aa,
+        layer_set,
+        PageBackground::White,
+    )
+}
 
-    // Allocate a pixmap with the same OVERLAP padding as the banded page
-    // renderer. This is essential for matching the banded baseline: the page
-    // pipeline always allocates `band_h + 2*BAND_OVERLAP` rows, even for a
-    // single-band render. tiny-skia's `Mask::fill_path` chooses between
-    // edge-clipped and unclipped rasterization based on whether the path
-    // bounds fit within the mask, and the two paths produce subtly different
-    // winding counts at some pixels. Without the OVERLAP padding here, the
-    // viewport pipeline rasterizes clip paths into a tighter mask than the
-    // banded pipeline does, producing 39 (and other counts) of edge-pixel
-    // divergences on samples like 1915_1.pdf.
-    const OVERLAP: u32 = 6;
-    let render_h = pixel_h + 2 * OVERLAP;
-    let mut pixmap = Pixmap::new(pixel_w, render_h).expect("Failed to create viewport pixmap");
-    // Start transparent — white background composited after content rendering
+/// Where a viewport render's pixmap lies in the display list's device
+/// space, and which elements it draws.
+#[derive(Clone, Copy)]
+struct RegionRows {
+    /// Device-space x of the pixmap's left edge and y of its first row.
+    vp_x: f64,
+    vp_y: f64,
+    /// Device-space right edge of the viewport: an element entirely right
+    /// of it, or left of `vp_x`, is not drawn.
+    vp_x_max: f64,
+    /// The device-space rows an element must reach to be drawn.
+    cull_y: (f64, f64),
+    /// Pixels per device-space unit.
+    scale_x: f64,
+    scale_y: f64,
+    /// The pixmap's size. It is always the banded page renderer's band
+    /// height plus `2 * BAND_OVERLAP` rows, even where fewer are shown:
+    /// tiny-skia's `Mask::fill_path` rasterizes a clip path that does not
+    /// fit the mask differently from one that does (edge-clipped against
+    /// unclipped), so a tighter pixmap than the page renderer's gives
+    /// clip edges different winding counts (39 pixels on `1915_1.pdf`).
+    width: u32,
+    height: u32,
+    /// The resolution hairlines are judged at: the reference DPI scaled
+    /// by the zoom.
+    effective_dpi: f64,
+}
+
+/// Draw `list` at `rows` into a pixmap of premultiplied pixels that starts
+/// transparent. `cmy_plane` says it is a CMYK page's CMY or spot pass
+/// ([`RenderContext::cmy_plane`]).
+#[expect(clippy::too_many_arguments)]
+fn render_viewport_pass(
+    list: &DisplayList,
+    prepared: &PreparedDisplayList,
+    rows: &RegionRows,
+    icc: Option<&IccCache>,
+    image_cache: Option<&ImageCache>,
+    no_aa: bool,
+    layer_set: &LayerSet,
+    cmy_plane: bool,
+) -> Pixmap {
+    let mut pixmap =
+        Pixmap::new(rows.width, rows.height).expect("Failed to create viewport pixmap");
+    // Start transparent — the paper is put under the content afterwards.
     pixmap.fill(Color::TRANSPARENT);
 
     let cmyk_buf = if page_needs_cmyk_buffer(list) {
-        Some(vec![0.0f32; pixel_w as usize * render_h as usize * 4])
+        Some(vec![0.0f32; rows.width as usize * rows.height as usize * 4])
     } else {
         None
     };
@@ -14255,31 +14349,26 @@ fn render_region_prepared_inner(
     };
 
     let elements = list.elements();
-    let vp_x_f = vp_x as f32;
-    let vp_y_f = vp_y as f32;
-    let sx = scale_x as f32;
-    let sy = scale_y as f32;
-    let vp_x_max = vp_x + vp_w;
-    let vp_y_max = vp_y + vp_h;
+    let vp_x_f = rows.vp_x as f32;
+    let vp_y_f = rows.vp_y as f32;
+    let sx = rows.scale_x as f32;
+    let sy = rows.scale_y as f32;
+    let (y_min, y_max) = rows.cull_y;
+    let outside = |b: &BBox2D| {
+        b.x_max <= rows.vp_x || b.x_min >= rows.vp_x_max || b.y_max <= y_min || b.y_min >= y_max
+    };
     let mesh_crowd = MeshCrowd::build(
         list,
         layer_set,
         (vp_x_f, vp_y_f),
         (sx, sy),
-        (pixel_w, render_h),
+        (rows.width, rows.height),
     );
 
     for epoch in &prepared.epochs {
         if !epoch.has_erase_page {
             match epoch.paint_bbox {
-                Some(ref pb)
-                    if pb.x_max <= vp_x
-                        || pb.x_min >= vp_x_max
-                        || pb.y_max <= vp_y
-                        || pb.y_min >= vp_y_max =>
-                {
-                    continue;
-                }
+                Some(ref pb) if outside(pb) => continue,
                 None => continue,
                 _ => {}
             }
@@ -14287,8 +14376,9 @@ fn render_region_prepared_inner(
 
         #[expect(clippy::needless_range_loop)]
         for i in epoch.start_idx..epoch.end_idx {
-            // OcgGroups with Clip/InitClip must always be processed — see
-            // the banded renderer for the rationale.
+            // OcgGroups containing Clip/InitClip must always be processed
+            // so their clip-state changes apply wherever the region is —
+            // see the banded renderer for the rationale.
             let force_process = matches!(
                 &elements[i],
                 DisplayElement::OcgGroup { elements: inner, .. }
@@ -14296,10 +14386,7 @@ fn render_region_prepared_inner(
             );
             if !force_process
                 && let Some(ref bbox) = prepared.bboxes[i]
-                && (bbox.x_max <= vp_x
-                    || bbox.x_min >= vp_x_max
-                    || bbox.y_max <= vp_y
-                    || bbox.y_min >= vp_y_max)
+                && outside(bbox)
             {
                 continue;
             }
@@ -14308,9 +14395,9 @@ fn render_region_prepared_inner(
                 vp_y: vp_y_f,
                 scale_x: sx,
                 scale_y: sy,
-                out_w: pixel_w,
-                out_h: render_h,
-                effective_dpi,
+                out_w: rows.width,
+                out_h: rows.height,
+                effective_dpi: rows.effective_dpi,
                 icc,
                 image_cache: image_cache.map(ImageCache::entries),
                 preprocessed: None,
@@ -14325,18 +14412,80 @@ fn render_region_prepared_inner(
                 mesh_crowd: Some(&mesh_crowd),
                 enclosing_clip: None,
                 transfer_suppressed: false,
-                cmy_plane: false,
+                cmy_plane,
             };
             render_element(&mut pixmap, &mut state, &elements[i], &ctx);
         }
     }
+    pixmap
+}
 
-    // Composite onto white background
-    composite_onto_white(pixmap.data_mut());
-    // Extract only the requested pixel_h rows (skip the OVERLAP padding at the bottom).
-    let row_bytes = pixel_w as usize * 4;
-    let end = pixel_h as usize * row_bytes;
-    pixmap.data()[..end].to_vec()
+/// Rows `keep` of a viewport render at `rows`, finished for output: on
+/// white paper or transparent, as `page_background` says.
+///
+/// A page that composites in CMYK (`cmyk`) is drawn once per pass and the
+/// passes merged, as the banded page renderer does; any other is drawn
+/// once. The passes' images are their own, converted as they are drawn:
+/// `image_cache` holds the page's.
+#[expect(clippy::too_many_arguments)]
+fn render_viewport_pixels(
+    list: &DisplayList,
+    prepared: &PreparedDisplayList,
+    cmyk: Option<&PreparedCmyk>,
+    rows: &RegionRows,
+    keep: std::ops::Range<usize>,
+    icc: Option<&IccCache>,
+    image_cache: Option<&ImageCache>,
+    no_aa: bool,
+    layer_set: &LayerSet,
+    page_background: PageBackground,
+) -> Vec<u8> {
+    let row_bytes = rows.width as usize * 4;
+    let bytes = keep.start * row_bytes..keep.end * row_bytes;
+    let Some(cmyk) = cmyk else {
+        let pixmap = render_viewport_pass(
+            list,
+            prepared,
+            rows,
+            icc,
+            image_cache,
+            no_aa,
+            layer_set,
+            false,
+        );
+        let mut out = pixmap.data()[bytes].to_vec();
+        finish_page_pixels(&mut out, page_background);
+        return out;
+    };
+    let page = &cmyk.page;
+    let passes: Vec<Pixmap> = page
+        .passes()
+        .zip(&cmyk.passes)
+        .map(|((pass, cmy_plane), prepared)| {
+            render_viewport_pass(
+                pass,
+                prepared,
+                rows,
+                Some(&page.icc),
+                None,
+                no_aa,
+                layer_set,
+                cmy_plane,
+            )
+        })
+        .collect();
+    let pass_rows: Vec<&[u8]> = passes.iter().map(|p| &p.data()[bytes.clone()]).collect();
+    let mut out = vec![0u8; bytes.len()];
+    cmyk_blend::merge(
+        pass_rows[0],
+        pass_rows[1],
+        &pass_rows[2..],
+        &page.planes.equivalents,
+        &mut out,
+        Some(&page.icc),
+        page_background,
+    );
+    out
 }
 
 /// Compute the number of bands and band height for viewport banding.
@@ -14384,7 +14533,6 @@ fn render_region_single_band_inner(
 
     let scale_x = pixel_w as f64 / vp_w;
     let scale_y = pixel_h as f64 / vp_h;
-    let effective_dpi = dpi * scale_x;
 
     // Output Y range for this band
     let out_y_start = band_idx * band_h;
@@ -14394,137 +14542,40 @@ fn render_region_single_band_inner(
         pixel_h - out_y_start
     };
 
-    // Add overlap above/below for anti-aliasing at seams.
-    //
-    // The pixmap is always `band_h + 2*OVERLAP` rows — matching the page
-    // renderer (`render_banded_to_sink`) — even at the bottom band, where
-    // content rendering stops at `pixel_h`. Without this, the bottom band's
-    // pixmap is shorter than the page renderer's, and tiny-skia's
-    // `Mask::fill_path` rasterizes clip paths into a tighter mask, producing
-    // edge-pixel divergences from the banded baseline (39 pixels on
-    // 1915_1.pdf, etc.). The extra rows below `pixel_h` are unused for output
-    // but ensure mask-size-independent rasterization.
-    const OVERLAP: u32 = 6;
-    let render_y_start = out_y_start.saturating_sub(OVERLAP);
-    let render_y_end = (out_y_start + actual_h + OVERLAP).min(pixel_h);
-    let render_h = band_h + 2 * OVERLAP;
-    let overlap_top = out_y_start - render_y_start;
+    // Overlap above and below for anti-aliasing at seams. The pixmap is
+    // `band_h + 2 * BAND_OVERLAP` rows even at the bottom band, where
+    // content stops at `pixel_h` (see `RegionRows::height`).
+    let render_y_start = out_y_start.saturating_sub(BAND_OVERLAP);
+    let render_y_end = (out_y_start + actual_h + BAND_OVERLAP).min(pixel_h);
+    let overlap_top = (out_y_start - render_y_start) as usize;
 
-    // Source-space Y range for culling
-    let src_y_min = vp_y + render_y_start as f64 / scale_y;
-    let src_y_max = vp_y + render_y_end as f64 / scale_y;
-
-    // Adjusted viewport offset for this band's pixmap
-    let band_vp_y = vp_y + render_y_start as f64 / scale_y;
-
-    let mut pixmap = Pixmap::new(pixel_w, render_h).expect("Failed to create band pixmap");
-    pixmap.fill(Color::TRANSPARENT);
-
-    let cmyk_buf = if page_needs_cmyk_buffer(list) {
-        Some(vec![0.0f32; pixel_w as usize * render_h as usize * 4])
-    } else {
-        None
+    let rows = RegionRows {
+        vp_x,
+        // The band's pixmap starts at its first overlap row.
+        vp_y: vp_y + render_y_start as f64 / scale_y,
+        vp_x_max: vp_x + vp_w,
+        cull_y: (
+            vp_y + render_y_start as f64 / scale_y,
+            vp_y + render_y_end as f64 / scale_y,
+        ),
+        scale_x,
+        scale_y,
+        width: pixel_w,
+        height: band_h + 2 * BAND_OVERLAP,
+        effective_dpi: dpi * scale_x,
     };
-
-    let mut state = BandState {
-        clip_region: None,
-        spare_mask: None,
-        clip_mask_cache: HashMap::new(),
-        clip_mask_seen: prepared.clip_seen.clone(),
-        clip_meetings: ClipMeetings::default(),
-        stroke_run: StrokeRun::default(),
-        mask_pool: Vec::new(),
-        cmyk_buffer: cmyk_buf,
-        op_bg_snapshot: None,
-        op_touched: None,
-        spot_mask: None,
-    };
-
-    let elements = list.elements();
-    let vp_x_f = vp_x as f32;
-    let band_vp_y_f = band_vp_y as f32;
-    let sx = scale_x as f32;
-    let sy = scale_y as f32;
-    let mesh_crowd = MeshCrowd::build(
+    render_viewport_pixels(
         list,
+        prepared,
+        prepared.cmyk(list, icc),
+        &rows,
+        overlap_top..overlap_top + actual_h as usize,
+        icc,
+        image_cache,
+        no_aa,
         layer_set,
-        (vp_x_f, band_vp_y_f),
-        (sx, sy),
-        (pixel_w, render_h),
-    );
-    let vp_x_max = vp_x + vp_w;
-
-    for epoch in &prepared.epochs {
-        if !epoch.has_erase_page {
-            match epoch.paint_bbox {
-                Some(ref pb)
-                    if pb.x_max <= vp_x
-                        || pb.x_min >= vp_x_max
-                        || pb.y_max <= src_y_min
-                        || pb.y_min >= src_y_max =>
-                {
-                    continue;
-                }
-                None => continue,
-                _ => {}
-            }
-        }
-
-        #[expect(clippy::needless_range_loop)]
-        for i in epoch.start_idx..epoch.end_idx {
-            // OcgGroups containing Clip/InitClip must always be processed
-            // regardless of this band's bbox — see the full-page banded
-            // renderer for the rationale.
-            let force_process = matches!(
-                &elements[i],
-                DisplayElement::OcgGroup { elements: inner, .. }
-                    if contains_clip_op(inner)
-            );
-            if !force_process
-                && let Some(ref bbox) = prepared.bboxes[i]
-                && (bbox.x_max <= vp_x
-                    || bbox.x_min >= vp_x_max
-                    || bbox.y_max <= src_y_min
-                    || bbox.y_min >= src_y_max)
-            {
-                continue;
-            }
-            let ctx = RenderContext {
-                vp_x: vp_x_f,
-                vp_y: band_vp_y_f,
-                scale_x: sx,
-                scale_y: sy,
-                out_w: pixel_w,
-                out_h: render_h,
-                effective_dpi,
-                icc,
-                image_cache: image_cache.map(ImageCache::entries),
-                preprocessed: None,
-                elem_idx: i,
-                no_aa,
-                opm_zero_transparent: false,
-                knockout_painter_pass: KnockoutPainterPass::None,
-                parent_group_isolated: false,
-                alpha_extraction_pass: false,
-                layer_set,
-                clip_neighbours: Some(&prepared.clip_neighbours),
-                mesh_crowd: Some(&mesh_crowd),
-                enclosing_clip: None,
-                transfer_suppressed: false,
-                cmy_plane: false,
-            };
-            render_element(&mut pixmap, &mut state, &elements[i], &ctx);
-        }
-    }
-
-    // Composite onto white background
-    composite_onto_white(pixmap.data_mut());
-
-    // Extract only the non-overlap rows
-    let row_bytes = pixel_w as usize * 4;
-    let start = overlap_top as usize * row_bytes;
-    let end = start + actual_h as usize * row_bytes;
-    pixmap.data()[start..end].to_vec()
+        PageBackground::White,
+    )
 }
 
 /// [`render_region_prepared_parallel`], with the layers a [`LayerSet`] shows or hides.
@@ -15344,7 +15395,6 @@ pub fn render_to_rgba_with_background(
     // Register any ICC profiles from shadings in the display list
     // (the caller's cache only has image profiles)
     register_shading_icc_profiles(list, &mut icc_cache);
-    cmyk_blend::prepare_cache(list, &mut icc_cache);
 
     let mut sink = MemorySink {
         data: Vec::new(),
@@ -15709,124 +15759,33 @@ pub fn render_region_with_background(
     // Effective DPI for hairline decisions — reference DPI scaled by zoom
     let effective_dpi = dpi * scale_x;
 
-    let bboxes = precompute_full_bboxes(list, effective_dpi);
-    let epochs = build_viewport_epochs(list, &bboxes);
-    let clip_seen = precompute_clip_seen(list);
-    let clip_neighbours = ClipNeighbours::build(list);
-
-    // OVERLAP padding to match `render_banded_to_sink`. See the comment in
-    // `render_region_prepared` for why this is required for tiny-skia
-    // mask-rasterization parity with the page renderer.
-    const OVERLAP: u32 = 6;
-    let render_h = pixel_h + 2 * OVERLAP;
-
-    let mut pixmap = Pixmap::new(pixel_w, render_h).expect("Failed to create viewport pixmap");
-    pixmap.fill(Color::TRANSPARENT);
-
-    let cmyk_buf = if page_needs_cmyk_buffer(list) {
-        Some(vec![0.0f32; pixel_w as usize * render_h as usize * 4])
-    } else {
-        None
+    // Prepared for this one render, with bounding boxes at the resolution
+    // it is drawn at.
+    let prepared = PreparedDisplayList::build(list, effective_dpi);
+    let cmyk = PreparedCmyk::new(list, icc, effective_dpi);
+    let rows = RegionRows {
+        vp_x,
+        vp_y,
+        vp_x_max: vp_x + vp_w,
+        cull_y: (vp_y, vp_y + vp_h),
+        scale_x,
+        scale_y,
+        width: pixel_w,
+        height: pixel_h + 2 * BAND_OVERLAP,
+        effective_dpi,
     };
-
-    let mut state = BandState {
-        clip_region: None,
-        spare_mask: None,
-        clip_mask_cache: HashMap::new(),
-        clip_mask_seen: clip_seen,
-        clip_meetings: ClipMeetings::default(),
-        stroke_run: StrokeRun::default(),
-        mask_pool: Vec::new(),
-        cmyk_buffer: cmyk_buf,
-        op_bg_snapshot: None,
-        op_touched: None,
-        spot_mask: None,
-    };
-
-    let elements = list.elements();
-    let vp_x_f = vp_x as f32;
-    let vp_y_f = vp_y as f32;
-    let sx = scale_x as f32;
-    let sy = scale_y as f32;
-    let vp_x_max = vp_x + vp_w;
-    let vp_y_max = vp_y + vp_h;
-    let mesh_crowd = MeshCrowd::build(
+    render_viewport_pixels(
         list,
+        &prepared,
+        cmyk.as_ref(),
+        &rows,
+        0..pixel_h as usize,
+        icc,
+        image_cache,
+        no_aa,
         &layer_set,
-        (vp_x_f, vp_y_f),
-        (sx, sy),
-        (pixel_w, render_h),
-    );
-
-    for epoch in &epochs {
-        // Epoch-level culling
-        if !epoch.has_erase_page {
-            match epoch.paint_bbox {
-                Some(ref pb)
-                    if pb.x_max <= vp_x
-                        || pb.x_min >= vp_x_max
-                        || pb.y_max <= vp_y
-                        || pb.y_min >= vp_y_max =>
-                {
-                    continue;
-                }
-                None => continue,
-                _ => {}
-            }
-        }
-
-        for i in epoch.start_idx..epoch.end_idx {
-            // OcgGroups with Clip/InitClip must always be processed — see
-            // render_region_prepared for the rationale.
-            let force_process = matches!(
-                &elements[i],
-                DisplayElement::OcgGroup { elements: inner, .. }
-                    if contains_clip_op(inner)
-            );
-            // Element-level culling
-            if !force_process
-                && let Some(ref bbox) = bboxes[i]
-                && (bbox.x_max <= vp_x
-                    || bbox.x_min >= vp_x_max
-                    || bbox.y_max <= vp_y
-                    || bbox.y_min >= vp_y_max)
-            {
-                continue;
-            }
-            let ctx = RenderContext {
-                vp_x: vp_x_f,
-                vp_y: vp_y_f,
-                scale_x: sx,
-                scale_y: sy,
-                out_w: pixel_w,
-                out_h: render_h,
-                effective_dpi,
-                icc,
-                image_cache: image_cache.map(ImageCache::entries),
-                preprocessed: None,
-                elem_idx: i,
-                no_aa,
-                opm_zero_transparent: false,
-                knockout_painter_pass: KnockoutPainterPass::None,
-                parent_group_isolated: false,
-                alpha_extraction_pass: false,
-                layer_set: &layer_set,
-                clip_neighbours: Some(&clip_neighbours),
-                mesh_crowd: Some(&mesh_crowd),
-                enclosing_clip: None,
-                transfer_suppressed: false,
-                cmy_plane: false,
-            };
-            render_element(&mut pixmap, &mut state, &elements[i], &ctx);
-        }
-    }
-
-    // Extract only the requested pixel_h rows (skip OVERLAP padding).
-    let row_bytes = pixel_w as usize * 4;
-    let end = pixel_h as usize * row_bytes;
-    let mut rgba = pixmap.data()[..end].to_vec();
-    finish_page_pixels(&mut rgba, page_background);
-    rgba
+        page_background,
+    )
 }
 /// Copy a rectangular region from parent pixmap into a smaller crop pixmap.
 fn copy_backdrop_crop(

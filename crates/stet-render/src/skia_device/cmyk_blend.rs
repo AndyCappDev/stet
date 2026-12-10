@@ -63,26 +63,62 @@ use stet_graphics::icc::ProfileHash;
 
 const CMYK_CMY: u8 = CMYK_C | CMYK_M | CMYK_Y;
 
-/// Whether a page composites through the two CMYK passes: its page group
+/// Whether a page composites through the CMYK passes: its page group
 /// is DeviceCMYK and something on it is transparent. A page with nothing
 /// transparent composites nothing, and Ghostscript ignores its page group.
-pub(super) fn takes_cmyk_path(list: &DisplayList) -> bool {
+fn takes_cmyk_path(list: &DisplayList) -> bool {
     std::env::var_os("STET_CMYK_BLEND").is_some()
         && list.page_group_color_space() == GroupColorSpace::DeviceCMYK
         && has_transparency(list)
 }
 
-/// Make `cache` ready for [`split`] on a page that [`takes_cmyk_path`]:
-/// the sRGB → CMYK reverse transform for plain RGB paints, and every
-/// ICC profile a paint, an image or a shading names, so each converts
-/// through its profile into the output intent's CMYK. A renderer's
-/// cache otherwise holds only the image and shading profiles it draws
-/// with, and none inside a pattern tile; an ICC-based colour reaches it
-/// already converted to RGB, with its source kept beside.
-pub(super) fn prepare_cache(list: &DisplayList, cache: &mut IccCache) {
-    if !takes_cmyk_path(list) {
-        return;
+/// A page that composites in CMYK, split into its passes, with the colour
+/// cache they are drawn and merged with.
+pub(super) struct CmykPage {
+    /// The page's passes.
+    pub planes: Planes,
+    /// The cache the page was split with: the caller's, made ready for
+    /// [`split`] by [`prepare_cache`].
+    pub icc: IccCache,
+}
+
+impl CmykPage {
+    /// The page `list` split into its passes, or `None` when it does not
+    /// take the path or something on it can't be represented, which
+    /// leaves the whole page on the RGB path. `icc` is the cache the page
+    /// renders with; it is copied, not changed.
+    ///
+    /// Every entry point that renders a page starts here, so each draws a
+    /// page the same way whichever one the caller took.
+    pub(super) fn new(list: &DisplayList, icc: Option<&IccCache>) -> Option<Self> {
+        if !takes_cmyk_path(list) {
+            return None;
+        }
+        let mut icc = icc.cloned().unwrap_or_default();
+        prepare_cache(list, &mut icc);
+        let planes = split(list, &icc)?;
+        Some(Self { planes, icc })
     }
+
+    /// The passes in the order [`merge`] takes them (CMY, K, then the spot
+    /// passes), each with whether it writes through a write mask
+    /// ([`RenderContext::cmy_plane`]): every pass but K, which has one
+    /// plate.
+    pub(super) fn passes(&self) -> impl Iterator<Item = (&DisplayList, bool)> {
+        [(&self.planes.cmy, true), (&self.planes.k, false)]
+            .into_iter()
+            .chain(self.planes.spots.iter().map(|s| (s, true)))
+    }
+}
+
+/// Make `cache` ready for [`split`]: the sRGB → CMYK reverse transform for
+/// plain RGB paints, and every ICC profile a paint, an image or a shading
+/// names, so each converts through its profile into the output intent's
+/// CMYK. A renderer's cache otherwise holds only the image and shading
+/// profiles it draws with, and none inside a pattern tile; an ICC-based
+/// colour reaches it already converted to RGB, with its source kept
+/// beside.
+fn prepare_cache(list: &DisplayList, cache: &mut IccCache) {
     cache.prepare_reverse_cmyk();
     register_profiles(list, cache);
 }
