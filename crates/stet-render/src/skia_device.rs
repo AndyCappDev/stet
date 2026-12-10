@@ -2280,13 +2280,10 @@ struct RenderContext<'a> {
     /// or content, or inside a group drawn with alpha below 1 or a blend
     /// mode other than Normal. See [`paint_transfer`].
     transfer_suppressed: bool,
-    /// True while drawing the CMY pass of a page composited in CMYK
-    /// ([`cmyk_blend`]), where red, green and blue hold the complements
-    /// of C, M and Y. A paint's `painted_channels` there name the plates
-    /// an overprinting paint writes, and become its write mask
-    /// ([`RenderContext::write_mask`]); a soft mask's mask, which keeps
-    /// its real colours, is drawn with this false.
-    cmy_plane: bool,
+    /// Whether this draws a page or one of the passes of a page
+    /// composited in CMYK ([`cmyk_blend`]). A soft mask's mask, which
+    /// keeps its real colours, is drawn as a page.
+    role: ListRole,
 }
 
 /// Override mode applied to `render_group` while the knockout group renders
@@ -2308,7 +2305,7 @@ impl RenderContext<'_> {
     /// standing for C, M and Y); everywhere else, all three.
     fn write_mask(&self, painted_channels: u8) -> [bool; 3] {
         use stet_graphics::device::{CMYK_C, CMYK_M, CMYK_Y};
-        if !self.cmy_plane || painted_channels & (CMYK_C | CMYK_M | CMYK_Y) == 0 {
+        if !self.role.cmy_plane() || painted_channels & (CMYK_C | CMYK_M | CMYK_Y) == 0 {
             return [true; 3];
         }
         [CMYK_C, CMYK_M, CMYK_Y].map(|bit| painted_channels & bit != 0)
@@ -6425,10 +6422,11 @@ fn render_group(
     //   - the parent already has one (CMYK context inheritance), OR
     //   - this group itself or one of its descendants declares an explicit
     //     `/CS DeviceCMYK`, meaning compositing within it needs CMYK math.
-    let needs_group_cmyk = has_overprint_elements(elements)
-        || band_state.cmyk_buffer.is_some()
-        || params.color_space == GroupColorSpace::DeviceCMYK
-        || has_cmyk_group(elements);
+    let needs_group_cmyk = ctx.role.keeps_cmyk_buffer()
+        && (has_overprint_elements(elements)
+            || band_state.cmyk_buffer.is_some()
+            || params.color_space == GroupColorSpace::DeviceCMYK
+            || has_cmyk_group(elements));
 
     // Decide whether to run the per-pixel CMYK composite-back. The default
     // (gated) rule restricts it to the cases the prior rendering session
@@ -6642,7 +6640,7 @@ fn render_group(
         mesh_crowd: ctx.mesh_crowd,
         enclosing_clip: EnclosingClip::for_group(mask_ref, ctx.enclosing_clip, crop_x, crop_y),
         transfer_suppressed: group_suppresses_transfer(ctx.transfer_suppressed, params),
-        cmy_plane: ctx.cmy_plane,
+        role: ctx.role,
     };
 
     let skip_indices = compute_obscured_fill_skips(elements);
@@ -7141,7 +7139,8 @@ fn render_knockout_group(
     accumulated.data_mut().copy_from_slice(&initial_backdrop);
 
     // Initial CMYK values for the knockout group
-    let needs_cmyk = has_overprint_elements(elements) || band_state.cmyk_buffer.is_some();
+    let needs_cmyk = ctx.role.keeps_cmyk_buffer()
+        && (has_overprint_elements(elements) || band_state.cmyk_buffer.is_some());
     let initial_cmyk = if needs_cmyk {
         let buf_size = eff_w as usize * eff_h as usize * 4;
         let mut buf = vec![0.0f32; buf_size];
@@ -7196,7 +7195,7 @@ fn render_knockout_group(
         mesh_crowd: ctx.mesh_crowd,
         enclosing_clip: None,
         transfer_suppressed: group_suppresses_transfer(ctx.transfer_suppressed, params),
-        cmy_plane: ctx.cmy_plane,
+        role: ctx.role,
     };
 
     // Persistent band state for clip tracking — clips must accumulate across
@@ -7643,7 +7642,7 @@ fn render_soft_masked(
         mesh_crowd: ctx.mesh_crowd,
         enclosing_clip: None,
         transfer_suppressed: true,
-        cmy_plane: ctx.cmy_plane,
+        role: ctx.role,
     };
 
     // 1a. INLINE PATH: Mask form contains nested offscreens.
@@ -7673,7 +7672,7 @@ fn render_soft_masked(
                 preprocessed: mask_preprocessed,
                 elem_idx: idx,
                 // The mask keeps its real colours.
-                cmy_plane: false,
+                role: ListRole::Page,
                 ..sub_ctx
             };
             render_element(&mut mask_pixmap, &mut mask_band, elem, &elem_ctx);
@@ -7710,7 +7709,9 @@ fn render_soft_masked(
     let backdrop = copy_backdrop_crop(pixmap, crop_x, crop_y, eff_w, eff_h);
     content_pixmap.data_mut().copy_from_slice(&backdrop);
 
-    let content_cmyk = if has_overprint_elements(content_list) || band_state.cmyk_buffer.is_some() {
+    let content_cmyk = if ctx.role.keeps_cmyk_buffer()
+        && (has_overprint_elements(content_list) || band_state.cmyk_buffer.is_some())
+    {
         let buf_size = eff_w as usize * eff_h as usize * 4;
         let mut buf = vec![0.0f32; buf_size];
         if let Some(ref parent_cmyk) = band_state.cmyk_buffer {
@@ -8221,7 +8222,7 @@ fn rasterize_mask(
         mesh_crowd: None,
         enclosing_clip: None,
         transfer_suppressed: true,
-        cmy_plane: false,
+        role: ListRole::Page,
     };
 
     // 5. Mask rendering doesn't participate in CMYK overprint compositing.
@@ -8870,7 +8871,7 @@ fn paint_pattern_fill(
                     mesh_crowd: None,
                     enclosing_clip: None,
                     transfer_suppressed: ctx.transfer_suppressed,
-                    cmy_plane: ctx.cmy_plane,
+                    role: ctx.role,
                 };
 
                 let mut tile_band = BandState {
@@ -8958,7 +8959,7 @@ fn paint_pattern_fill(
                 mesh_crowd: None,
                 enclosing_clip: None,
                 transfer_suppressed: ctx.transfer_suppressed,
-                cmy_plane: ctx.cmy_plane,
+                role: ctx.role,
             };
             let mut part_bs = BandState {
                 clip_region: None,
@@ -10012,7 +10013,7 @@ impl OutputDevice for SkiaDevice {
                 mesh_crowd: None,
                 enclosing_clip: None,
                 transfer_suppressed: false,
-                cmy_plane: false,
+                role: ListRole::Page,
             };
             render_pattern_fill(&mut self.pixmap, &mut band_state, params, &ctx);
         }
@@ -12631,7 +12632,13 @@ fn render_banded_to_sink(
         Some(page) => page
             .passes()
             .map(|(pass, cmy_plane)| {
-                BandPrep::with_plane(pass, dpi, icc_cache, layer_set, cmy_plane)
+                BandPrep::with_role(
+                    pass,
+                    dpi,
+                    icc_cache,
+                    layer_set,
+                    ListRole::Pass { cmy_plane },
+                )
             })
             .collect(),
         None => vec![BandPrep::new(list, dpi, icc_cache, layer_set)],
@@ -12725,6 +12732,45 @@ fn render_banded_to_sink(
     sink.end_page()
 }
 
+/// Whether a display list being drawn is a whole page or one of the passes
+/// a page on the CMYK path is split into ([`cmyk_blend::CmykPage`]).
+#[derive(Clone, Copy)]
+enum ListRole {
+    Page,
+    /// A pass. `cmy_plane` is set for the CMY pass and the spot passes,
+    /// where red, green and blue hold the complements of three plates. A
+    /// paint's `painted_channels` there name the plates an overprinting
+    /// paint writes, and become its write mask
+    /// ([`RenderContext::write_mask`]).
+    Pass {
+        cmy_plane: bool,
+    },
+}
+
+impl ListRole {
+    /// Whether the list's red, green and blue are three plates written
+    /// through a write mask.
+    fn cmy_plane(self) -> bool {
+        matches!(self, Self::Pass { cmy_plane: true })
+    }
+
+    /// Whether the list, and the groups and soft masks' content in it, may
+    /// keep the CMYK buffer beside the pixmap.
+    ///
+    /// A pass never does. Its pixels are already plate values, and none of
+    /// its paints overprints or carries a native CMYK colour, so a buffer
+    /// would feed nothing. Filling one would still cost a conversion
+    /// through the profile for every pixel of every gradient and image.
+    fn keeps_cmyk_buffer(self) -> bool {
+        matches!(self, Self::Page)
+    }
+
+    /// Whether drawing `list` needs the CMYK buffer.
+    fn needs_cmyk_buffer(self, list: &DisplayList) -> bool {
+        self.keeps_cmyk_buffer() && page_needs_cmyk_buffer(list)
+    }
+}
+
 /// Extra rows rendered above and below each band to provide anti-aliasing
 /// context at band seams. Without this, tiny-skia clips geometry at the
 /// pixmap edge, producing visible discontinuities in thin diagonal strokes.
@@ -12745,22 +12791,22 @@ struct BandPrep<'a> {
     needs_cmyk_buffer: bool,
     /// Images converted and prescaled once (instead of per band).
     preprocessed_images: Vec<CacheEntry<PreprocessedImage>>,
-    /// The list is a page's CMY pass ([`RenderContext::cmy_plane`]).
-    cmy_plane: bool,
+    /// Whether the list is a page or one of a page's passes.
+    role: ListRole,
 }
 
 impl<'a> BandPrep<'a> {
     fn new(list: &'a DisplayList, dpi: f64, icc_cache: &IccCache, layer_set: &LayerSet) -> Self {
-        Self::with_plane(list, dpi, icc_cache, layer_set, false)
+        Self::with_role(list, dpi, icc_cache, layer_set, ListRole::Page)
     }
 
-    /// [`BandPrep::new`] for a page's CMY pass when `cmy_plane` is set.
-    fn with_plane(
+    /// [`BandPrep::new`] for a list in the given role.
+    fn with_role(
         list: &'a DisplayList,
         dpi: f64,
         icc_cache: &IccCache,
         layer_set: &LayerSet,
-        cmy_plane: bool,
+        role: ListRole,
     ) -> Self {
         let bboxes = precompute_bboxes(list, dpi);
         let epochs = build_clip_epochs(list, &bboxes);
@@ -12770,9 +12816,9 @@ impl<'a> BandPrep<'a> {
             bboxes,
             clip_seen: precompute_clip_seen(list),
             clip_neighbours: ClipNeighbours::build(list),
-            needs_cmyk_buffer: page_needs_cmyk_buffer(list),
+            needs_cmyk_buffer: role.needs_cmyk_buffer(list),
             preprocessed_images: preprocess_images_for_bands(list, Some(icc_cache), layer_set),
-            cmy_plane,
+            role,
         }
     }
 
@@ -12884,7 +12930,7 @@ impl<'a> BandPrep<'a> {
                     mesh_crowd: Some(&mesh_crowd),
                     enclosing_clip: None,
                     transfer_suppressed: false,
-                    cmy_plane: self.cmy_plane,
+                    role: self.role,
                 };
                 render_element(&mut band_pixmap, &mut band_state, &elements[i], &ctx);
             }
@@ -14309,9 +14355,8 @@ struct RegionRows {
     effective_dpi: f64,
 }
 
-/// Draw `list` at `rows` into a pixmap of premultiplied pixels that starts
-/// transparent. `cmy_plane` says it is a CMYK page's CMY or spot pass
-/// ([`RenderContext::cmy_plane`]).
+/// Draw `list`, a page or one of its passes as `role` says, at `rows` into
+/// a pixmap of premultiplied pixels that starts transparent.
 #[expect(clippy::too_many_arguments)]
 fn render_viewport_pass(
     list: &DisplayList,
@@ -14321,14 +14366,14 @@ fn render_viewport_pass(
     image_cache: Option<&ImageCache>,
     no_aa: bool,
     layer_set: &LayerSet,
-    cmy_plane: bool,
+    role: ListRole,
 ) -> Pixmap {
     let mut pixmap =
         Pixmap::new(rows.width, rows.height).expect("Failed to create viewport pixmap");
     // Start transparent — the paper is put under the content afterwards.
     pixmap.fill(Color::TRANSPARENT);
 
-    let cmyk_buf = if page_needs_cmyk_buffer(list) {
+    let cmyk_buf = if role.needs_cmyk_buffer(list) {
         Some(vec![0.0f32; rows.width as usize * rows.height as usize * 4])
     } else {
         None
@@ -14412,7 +14457,7 @@ fn render_viewport_pass(
                 mesh_crowd: Some(&mesh_crowd),
                 enclosing_clip: None,
                 transfer_suppressed: false,
-                cmy_plane,
+                role,
             };
             render_element(&mut pixmap, &mut state, &elements[i], &ctx);
         }
@@ -14451,7 +14496,7 @@ fn render_viewport_pixels(
             image_cache,
             no_aa,
             layer_set,
-            false,
+            ListRole::Page,
         );
         let mut out = pixmap.data()[bytes].to_vec();
         finish_page_pixels(&mut out, page_background);
@@ -14470,7 +14515,7 @@ fn render_viewport_pixels(
                 None,
                 no_aa,
                 layer_set,
-                cmy_plane,
+                ListRole::Pass { cmy_plane },
             )
         })
         .collect();

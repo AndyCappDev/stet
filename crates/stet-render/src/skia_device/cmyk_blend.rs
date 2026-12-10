@@ -102,7 +102,7 @@ impl CmykPage {
 
     /// The passes in the order [`merge`] takes them (CMY, K, then the spot
     /// passes), each with whether it writes through a write mask
-    /// ([`RenderContext::cmy_plane`]): every pass but K, which has one
+    /// ([`ListRole::Pass`]): every pass but K, which has one
     /// plate.
     pub(super) fn passes(&self) -> impl Iterator<Item = (&DisplayList, bool)> {
         [(&self.planes.cmy, true), (&self.planes.k, false)]
@@ -1932,7 +1932,8 @@ mod tests {
         let planes = split(&list(elements), &icc).expect("the page splits");
         let layers = LayerSet::new();
         let render = |pass: &DisplayList, plane: bool| {
-            let prep = BandPrep::with_plane(pass, 72.0, &icc, &layers, plane);
+            let role = ListRole::Pass { cmy_plane: plane };
+            let prep = BandPrep::with_role(pass, 72.0, &icc, &layers, role);
             prep.render_band(SIZE, SIZE, SIZE, 0, 72.0, Some(&icc), false, &layers)
         };
         let cmy = render(&planes.cmy, true);
@@ -1970,7 +1971,12 @@ mod tests {
     /// (`cmy_plane`) or as an ordinary list.
     fn cmy_ink(pass: &DisplayList, icc: &IccCache, cmy_plane: bool) -> [u8; 3] {
         let layers = LayerSet::new();
-        let prep = BandPrep::with_plane(pass, 72.0, icc, &layers, cmy_plane);
+        let role = if cmy_plane {
+            ListRole::Pass { cmy_plane }
+        } else {
+            ListRole::Page
+        };
+        let prep = BandPrep::with_role(pass, 72.0, icc, &layers, role);
         let pixmap = prep.render_band(SIZE, SIZE, SIZE, 0, 72.0, Some(icc), false, &layers);
         let i = ((SIZE / 2) * SIZE + SIZE / 2) as usize * 4;
         let p = &pixmap.data()[i..i + 4];
