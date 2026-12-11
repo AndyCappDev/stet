@@ -432,7 +432,16 @@ fn cshow_type0(
                     _ => c.code & 0xff,
                 };
                 let width = measure_base_run(ctx, base, &type0_fm, &[c])?;
-                (code, width, base, None)
+                // A Type 3 descendant's procedure shows the CID selected
+                // in it (PLRM 5.11.4).
+                let pending = match base.value {
+                    PsValue::Dict(base_entity) => match base_glyph(ctx, base_entity, &c) {
+                        BaseGlyph::Cid { cid, .. } => Some(cid),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                (code, width, base, pending)
             }
         };
         let proc_font = cshow_font(ctx, font_entity, font_num, desc, &type0_fm)?;
@@ -495,6 +504,39 @@ fn cshow_cid(ctx: &Context) -> Result<(EntityId, i32, ShownCode), PsError> {
     };
     let code = ctx.cshow_pending_code.unwrap_or(cid as u32);
     Ok((root, font_wmode(ctx, root), ShownCode::cid(code, cid)))
+}
+
+/// With CIDFont `font_obj` current and a CID pending: the Type 0 font and
+/// font number its Text elements name, the CIDFont whose character
+/// collection gives their text, the writing mode, and the code. Inside a
+/// `cshow` procedure the CIDFont is the descendant `cshow` made current,
+/// and the text that descendant's. Inside a Type 3 descendant's
+/// procedure, showing the CID a CMap selected in it (PLRM 5.11.4), the
+/// CIDFont is whichever the procedure chose, so its text names it
+/// composed with an Identity CMap, as `glyphshow` does.
+fn pending_cid_target(
+    ctx: &mut Context,
+    font_obj: PsObject,
+    font_entity: EntityId,
+) -> Result<((EntityId, usize), EntityId, i32, ShownCode), PsError> {
+    let (root, wmode, code) = cshow_cid(ctx)?;
+    let cshow_num = ctx
+        .cshow_fonts
+        .iter()
+        .find(|((r, _), f)| *r == root && f.value == font_obj.value)
+        .map(|((_, n), _)| *n);
+    match cshow_num {
+        Some(font_num) => match descendant(ctx, root, font_num)? {
+            Descendant::Cid(cidfont) => Ok(((root, font_num), cidfont, wmode, code)),
+            Descendant::Base(_) => Err(PsError::InvalidFont),
+        },
+        None => {
+            let PsValue::Dict(text_font) = cid_glyphshow_font(ctx, font_obj)?.value else {
+                return Err(PsError::InvalidFont);
+            };
+            Ok(((text_font, 0), font_entity, wmode, code))
+        }
+    }
 }
 
 /// One character code of a string shown with a CMap-keyed Type 0 font.
@@ -951,7 +993,10 @@ pub fn op_setcachedevice(ctx: &mut Context) -> Result<(), PsError> {
 ///
 /// Set cache device parameters for dual writing mode metrics.
 /// Records the mode 0 character width (w0x, w0y) and mode 1 metrics
-/// (w1x, w1y, vx, vy) for Type 3 font BuildChar procedures.
+/// (w1x, w1y, vx, vy) for Type 3 font BuildChar procedures. A glyph set
+/// vertically ([`Context::glyph_vertical`]) has its origin moved to v
+/// before the current point (PLRM 5.4): the glyph space is translated by
+/// −v, so what the procedure paints next is placed there.
 pub fn op_setcachedevice2(ctx: &mut Context) -> Result<(), PsError> {
     if ctx.o_stack.len() < 10 {
         return Err(PsError::StackUnderflow);
@@ -975,6 +1020,9 @@ pub fn op_setcachedevice2(ctx: &mut Context) -> Result<(), PsError> {
     let vy = ctx.o_stack.peek(0)?.as_f64().unwrap();
     for _ in 0..10 {
         ctx.o_stack.pop()?;
+    }
+    if std::mem::take(&mut ctx.glyph_vertical) {
+        ctx.gstate.ctm = ctx.gstate.ctm.concat(&Matrix::translate(-vx, -vy));
     }
     ctx.char_width = Some((w0x, w0y));
     ctx.char_width_mode1 = Some(((w1x, w1y), (vx, vy)));
@@ -1088,15 +1136,12 @@ pub fn op_glyphshow(ctx: &mut Context) -> Result<(), PsError> {
 
     ctx.o_stack.pop()?;
 
-    recorded_show(ctx, |ctx| {
-        render_glyphshow(ctx, font_obj, font_entity, glyph_name_id)
-    })
+    recorded_show(ctx, |ctx| render_glyphshow(ctx, font_entity, glyph_name_id))
 }
 
 /// The rendering half of `glyphshow`, after its operand checks.
 fn render_glyphshow(
     ctx: &mut Context,
-    font_obj: PsObject,
     font_entity: EntityId,
     glyph_name_id: stet_core::object::NameId,
 ) -> Result<(), PsError> {
@@ -1108,7 +1153,7 @@ fn render_glyphshow(
 
     // Type 3 has no CharStrings — the glyph is a procedure, not a charstring.
     if font_type == 3 {
-        return glyphshow_type3(ctx, font_obj, font_entity, glyph_name_id);
+        return glyphshow_type3(ctx, font_entity, glyph_name_id);
     }
 
     // Get CharStrings dict
@@ -1500,12 +1545,8 @@ fn render_show(
         .and_then(|obj| obj.as_i32())
         .unwrap_or(1);
 
-    if font_type == 3 {
-        return render_show_type3(ctx, bytes, extra_ax, extra_ay, width_char, cx, cy, false);
-    }
-
     if is_cidfont(ctx, font_entity) {
-        let (root, wmode, code) = cshow_cid(ctx)?;
+        let (target, text_cidfont, wmode, code) = pending_cid_target(ctx, font_obj, font_entity)?;
         let spacing = Spacing {
             ax: extra_ax,
             ay: extra_ay,
@@ -1513,19 +1554,9 @@ fn render_show(
             cx,
             cy,
         };
-        // The descendant `cshow` scaled this CIDFont from, for its text.
-        let font_num = ctx
-            .cshow_fonts
-            .iter()
-            .find(|((r, _), f)| *r == root && f.value == font_obj.value)
-            .map_or(0, |((_, n), _)| *n);
-        let text_cidfont = match descendant(ctx, root, font_num)? {
-            Descendant::Cid(cidfont) => cidfont,
-            Descendant::Base(_) => return Err(PsError::InvalidFont),
-        };
         return show_cid_run(
             ctx,
-            (root, font_num),
+            target,
             (font_entity, text_cidfont),
             wmode,
             &Matrix::identity(),
@@ -1534,18 +1565,24 @@ fn render_show(
         );
     }
 
+    if font_type == 3 {
+        return render_show_type3(ctx, bytes, extra_ax, extra_ay, width_char, cx, cy, false);
+    }
+
     // Type 0 (composite) and Type 42 (TrueType)
     if font_type == 0 || font_type == 42 {
-        return render_show_composite(
-            ctx,
-            font_entity,
-            bytes,
-            extra_ax,
-            extra_ay,
-            width_char,
-            cx,
-            cy,
-        );
+        return as_root(ctx, font_type == 0, |ctx| {
+            render_show_composite(
+                ctx,
+                font_entity,
+                bytes,
+                extra_ax,
+                extra_ay,
+                width_char,
+                cx,
+                cy,
+            )
+        });
     }
 
     // Type 2 (CFF)
@@ -2686,17 +2723,29 @@ enum BaseGlyph {
     /// A glyph by name, as `glyphshow` shows it: one no code of the
     /// `Encoding` names.
     Name(stet_core::object::NameId),
+    /// A Type 3 font's glyph for character `code`, the last byte of the
+    /// code that selected CID `cid` in it: a CIDFont shown in its
+    /// procedure shows the CID (PLRM 5.11.4).
+    Cid { code: u8, cid: i32 },
 }
 
-/// The glyph base font `font` shows for `selector`. A code is its last
-/// byte, and a name the `Encoding` holds its code there; a name the font
-/// has no glyph for, a CID and an unmapped code are `.notdef` (Ghostscript:
-/// a CID or a missing name in Helvetica has `.notdef`'s width, and `<0142>`
-/// shows `B`).
-fn base_glyph(ctx: &Context, font: EntityId, selector: Selector) -> BaseGlyph {
+/// The glyph base font `font` shows for code `c`. A code is its last byte,
+/// and a name the `Encoding` holds its code there; a CID in a Type 3 font
+/// is the shown code's last byte, with the CID pending for a CIDFont its
+/// procedure shows (PLRM 5.11.4; Ghostscript does the same). A name the
+/// font has no glyph for, any other CID and an unmapped code are
+/// `.notdef` (Ghostscript: a CID or a missing name in Helvetica has
+/// `.notdef`'s width, and `<0142>` shows `B`).
+fn base_glyph(ctx: &Context, font: EntityId, c: &ShownCode) -> BaseGlyph {
     let notdef = ctx.name_cache.n_notdef;
-    let name = match selector {
+    let name = match c.target.selector {
         Selector::Code(c) => return BaseGlyph::Code(c as u8),
+        Selector::Cid(cid) if font_type_of(ctx, font) == 3 => {
+            return BaseGlyph::Cid {
+                code: (c.code & 0xff) as u8,
+                cid,
+            };
+        }
         Selector::Name(name) if font_has_glyph(ctx, font, name) => name,
         _ => notdef,
     };
@@ -2704,6 +2753,44 @@ fn base_glyph(ctx: &Context, font: EntityId, selector: Selector) -> BaseGlyph {
         Some(code) => BaseGlyph::Code(code),
         None => BaseGlyph::Name(name),
     }
+}
+
+/// The `FontType` of `font`, 1 if it has none.
+fn font_type_of(ctx: &Context, font: EntityId) -> i32 {
+    ctx.dicts
+        .get(font, &DictKey::Name(ctx.name_cache.n_font_type))
+        .and_then(|o| o.as_i32())
+        .unwrap_or(1)
+}
+
+/// Run `f` with CID `cid`, selected with code `code`, pending
+/// ([`Context::cshow_pending_cid`]), and what was pending before after it.
+fn with_pending_cid<R>(
+    ctx: &mut Context,
+    cid: i32,
+    code: u32,
+    f: impl FnOnce(&mut Context) -> R,
+) -> R {
+    let saved_cid = ctx.cshow_pending_cid.replace(cid);
+    let saved_code = ctx.cshow_pending_code.replace(code);
+    let result = f(ctx);
+    ctx.cshow_pending_cid = saved_cid;
+    ctx.cshow_pending_code = saved_code;
+    result
+}
+
+/// Run `f`, which shows a string of the current font, with the current
+/// font as the root font when it is a Type 0 font (`composite`) and no
+/// enclosing show set one: a descendant's procedure, and a `cshow`
+/// procedure, then get it from `rootfont` (PLRM, `rootfont`).
+fn as_root<R>(ctx: &mut Context, composite: bool, f: impl FnOnce(&mut Context) -> R) -> R {
+    let saved = ctx.gstate.root_font;
+    if composite && saved.is_none() {
+        ctx.gstate.root_font = ctx.gstate.current_font;
+    }
+    let result = f(ctx);
+    ctx.gstate.root_font = saved;
+    result
 }
 
 /// Whether base font `font` has a glyph named `name`: a `CharStrings`
@@ -2756,6 +2843,16 @@ fn show_cid_run(
     codes: &[ShownCode],
     spacing: &Spacing,
 ) -> Result<(), PsError> {
+    if is_proc_cidfont(ctx, cidfont_entity) {
+        return show_proc_cid_run(
+            ctx,
+            (font_entity, cidfont_entity, text_cidfont),
+            wmode,
+            type0_fm,
+            codes,
+            spacing,
+        );
+    }
     let text_font = cid_text_font(ctx, font_entity, font_num, text_cidfont)?;
     let cidfont_fm = read_font_matrix(ctx, cidfont_entity);
     let cids: Vec<i32> = codes.iter().map(ShownCode::cid_selector).collect();
@@ -2835,6 +2932,68 @@ fn show_cid_run(
     Ok(())
 }
 
+/// Whether CIDFont `cidfont` is a Type 1 CIDFont, whose `BuildGlyph`
+/// builds its glyphs (PLRM 5.11.3).
+fn is_proc_cidfont(ctx: &Context, cidfont: EntityId) -> bool {
+    ctx.names
+        .find(b"CIDFontType")
+        .and_then(|id| ctx.dicts.get(cidfont, &DictKey::Name(id)))
+        .and_then(|o| o.as_i32())
+        == Some(1)
+}
+
+/// Show `codes`, CIDs of Type 1 CIDFont `cidfont` (whose character
+/// collection, or `text_cidfont`'s, gives their text), a descendant of
+/// Type 0 font `root` whose `FontMatrix` is `type0_fm`. Each glyph is
+/// built by the CIDFont's `BuildGlyph`, given the CID ([`show_proc_glyphs`]),
+/// in the CIDFont's glyph space as the Type 0 font places it
+/// ([`in_descendant`]). The spacing is user space, which the descendant
+/// sees through `type0_fm`, so `ax` and `ay` go in through its inverse;
+/// `widthshow` compares each glyph's code, so under it each glyph is shown
+/// alone.
+fn show_proc_cid_run(
+    ctx: &mut Context,
+    (root, cidfont, text_cidfont): (EntityId, EntityId, EntityId),
+    wmode: i32,
+    type0_fm: &Matrix,
+    codes: &[ShownCode],
+    spacing: &Spacing,
+) -> Result<(), PsError> {
+    let cid_text = if ctx.text_capture.is_some() {
+        text_record::cid_text_source(ctx, root, text_cidfont)
+    } else {
+        Default::default()
+    };
+    let inverse = type0_fm.invert().ok_or(PsError::UndefinedResult)?;
+    let (ax, ay) = inverse.transform_delta(spacing.ax, spacing.ay);
+    let inner = Spacing {
+        ax,
+        ay,
+        ..NO_SPACING
+    };
+    let per_glyph = spacing.width_char >= 0;
+    let runs: Vec<&[ShownCode]> = if per_glyph {
+        codes.chunks(1).collect()
+    } else {
+        vec![codes]
+    };
+    for run in runs {
+        let glyphs: Vec<ProcGlyph> = run
+            .iter()
+            .map(|c| ProcGlyph::Cid(c.cid_selector()))
+            .collect();
+        with_composite_codes(ctx, run, |ctx| {
+            in_descendant(ctx, PsObject::dict(cidfont), type0_fm, |ctx| {
+                show_proc_glyphs(ctx, &glyphs, &inner, false, wmode == 1, cid_text)
+            })
+        })?;
+        if per_glyph && run[0].widthshow_key() == spacing.width_char {
+            shift_current_point(ctx, spacing.cx, spacing.cy);
+        }
+    }
+    Ok(())
+}
+
 /// Show `codes`, all mapped to base font `desc`, a descendant of a Type 0
 /// font whose `FontMatrix` is `type0_fm`, from the current point, through
 /// the base font's own show (see [`in_descendant`]): each run of codes in
@@ -2856,7 +3015,7 @@ fn show_base_run(
     let (ax, ay) = inverse.transform_delta(spacing.ax, spacing.ay);
     let glyphs: Vec<BaseGlyph> = codes
         .iter()
-        .map(|c| base_glyph(ctx, desc_entity, c.target.selector))
+        .map(|c| base_glyph(ctx, desc_entity, c))
         .collect();
     let mut k = 0;
     while k < glyphs.len() {
@@ -2872,7 +3031,7 @@ fn show_base_run(
                     .iter()
                     .filter_map(|g| match g {
                         BaseGlyph::Code(c) => Some(*c),
-                        BaseGlyph::Name(_) => None,
+                        _ => None,
                     })
                     .collect();
                 with_composite_codes(ctx, &codes[k..end], |ctx| {
@@ -2884,10 +3043,19 @@ fn show_base_run(
             BaseGlyph::Name(name) => {
                 with_composite_codes(ctx, &codes[k..end], |ctx| {
                     in_descendant(ctx, desc, type0_fm, |ctx| {
-                        render_glyphshow(ctx, desc, desc_entity, name)
+                        render_glyphshow(ctx, desc_entity, name)
                     })
                 })?;
                 shift_current_point(ctx, spacing.ax, spacing.ay);
+            }
+            BaseGlyph::Cid { code, cid } => {
+                with_composite_codes(ctx, &codes[k..end], |ctx| {
+                    in_descendant(ctx, desc, type0_fm, |ctx| {
+                        with_pending_cid(ctx, cid, codes[k].code, |ctx| {
+                            render_show(ctx, &[code], ax, ay, -1, 0.0, 0.0)
+                        })
+                    })
+                })?;
             }
         }
         if spacing.width_char >= 0 && codes[k].widthshow_key() == spacing.width_char {
@@ -3895,29 +4063,41 @@ fn encoding_name_for_code(
 /// `show` and its variants select glyphs by character code. `glyphshow`
 /// selects by name and bypasses `Encoding` entirely (PLRM: "glyphshow bypasses
 /// the current font's Encoding array"), so it can reach a glyph no code maps
-/// to — that glyph has no code to key on and needs the name.
+/// to — that glyph has no code to key on and needs the name. A glyph built
+/// for a CID is kept by the CID ([`Context::type3_cid_glyphs`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Type3CacheKey {
     Code(u8),
     Name(stet_core::object::NameId),
+    Cid(i32),
 }
 
-/// Look up a Type 3 glyph in the per-font cache.
-///
-/// Only a glyph built under the linear part of `ctm` is found: its marks are
-/// in device space.
+/// Look up a Type 3 glyph in the per-font cache, to be drawn under `ctm`:
+/// one built under a CTM with another linear part is not found, since its
+/// marks are in device space.
 fn type3_cache_get(
     ctx: &Context,
     font_entity: EntityId,
     key: Type3CacheKey,
     ctm: &Matrix,
 ) -> Option<CachedType3Glyph> {
-    let gc = ctx.glyph_caches.get(&font_entity)?;
-    let cg = match key {
-        Type3CacheKey::Code(code) => gc.by_charcode.get(&code),
-        Type3CacheKey::Name(name) => gc.by_type3_name.get(&name),
-    }?;
-    (cg.device_matrix == linear_part(ctm)).then(|| cg.clone())
+    type3_cached(ctx, font_entity, key)
+        .filter(|cg| cg.device_matrix == linear_part(ctm))
+        .cloned()
+}
+
+/// A Type 3 glyph in the per-font cache, built under any CTM: its metrics
+/// are the same under every one.
+fn type3_cached(
+    ctx: &Context,
+    font_entity: EntityId,
+    key: Type3CacheKey,
+) -> Option<&CachedType3Glyph> {
+    match key {
+        Type3CacheKey::Code(code) => ctx.glyph_caches.get(&font_entity)?.by_charcode.get(&code),
+        Type3CacheKey::Name(name) => ctx.glyph_caches.get(&font_entity)?.by_type3_name.get(&name),
+        Type3CacheKey::Cid(cid) => ctx.type3_cid_glyphs.get(&(font_entity, cid)),
+    }
 }
 
 /// The linear part `[a b c d]` of `m`.
@@ -3932,6 +4112,10 @@ fn type3_cache_put(
     key: Type3CacheKey,
     entry: CachedType3Glyph,
 ) {
+    if let Type3CacheKey::Cid(cid) = key {
+        ctx.type3_cid_glyphs.insert((font_entity, cid), entry);
+        return;
+    }
     let cache = ctx.glyph_caches.entry(font_entity).or_default();
     match key {
         Type3CacheKey::Code(code) => {
@@ -3940,24 +4124,24 @@ fn type3_cache_put(
         Type3CacheKey::Name(name) => {
             cache.by_type3_name.insert(name, entry);
         }
+        Type3CacheKey::Cid(_) => {}
     }
 }
 
-/// Replay an already-built Type 3 glyph at `(cur_x, cur_y)` in user space.
+/// Replay an already-built Type 3 glyph with its origin at `origin` in user
+/// space.
 ///
 /// `setcachedevice` makes a glyph a stencil (PLRM), so the cached marks are
 /// translated into place and recolored with the *current* colour rather than
-/// the one in force when the glyph was first built. Returns the glyph's width
-/// in glyph space.
+/// the one in force when the glyph was first built.
 fn replay_cached_type3(
     ctx: &mut Context,
     cg: &CachedType3Glyph,
-    cur_x: f64,
-    cur_y: f64,
+    origin: (f64, f64),
     ctm: &Matrix,
     charpath: bool,
-) -> Type3Metrics {
-    let (dev_x, dev_y) = ctm.transform_point(cur_x, cur_y);
+) {
+    let (dev_x, dev_y) = ctm.transform_point(origin.0, origin.1);
     let dx = dev_x - cg.origin_dev_x;
     let dy = dev_y - cg.origin_dev_y;
     let paint = crate::paint_ops::capture_paint_color(ctx);
@@ -3977,10 +4161,6 @@ fn replay_cached_type3(
         for elem in recolored {
             target.push(elem);
         }
-    }
-    Type3Metrics {
-        width: cg.width,
-        bbox: cg.bbox,
     }
 }
 
@@ -4049,11 +4229,333 @@ fn same_path(a: &PsPath, b: &PsPath) -> bool {
 }
 
 /// What a Type 3 glyph procedure declared about its glyph, in glyph space.
+#[derive(Clone, Copy)]
 struct Type3Metrics {
-    /// The width from `setcachedevice` / `setcharwidth`.
+    /// The width from `setcachedevice` / `setcharwidth`: w0.
     width: (f64, f64),
     /// The bounding box from `setcachedevice`; `None` after `setcharwidth`.
     bbox: Option<[f64; 4]>,
+    /// The writing-mode-1 metrics from `setcachedevice2`: w1, and v, from
+    /// the glyph's mode-0 origin to its mode-1 origin.
+    mode1: Option<((f64, f64), (f64, f64))>,
+}
+
+impl Type3Metrics {
+    /// The metrics a cached glyph was built with.
+    fn of(cg: &CachedType3Glyph) -> Self {
+        Self {
+            width: cg.width,
+            bbox: cg.bbox,
+            mode1: cg.mode1,
+        }
+    }
+
+    /// Whether the glyph is set vertically: in writing mode 1 (`wmode1`),
+    /// when it has mode-1 metrics. A glyph with one set of metrics ignores
+    /// the writing mode (PLRM 5.4).
+    fn vertical(&self, wmode1: bool) -> bool {
+        wmode1 && self.mode1.is_some()
+    }
+
+    /// How far the glyph moves the current point, in glyph space: w1 when
+    /// set vertically, else w0.
+    fn advance(&self, wmode1: bool) -> (f64, f64) {
+        match self.mode1 {
+            Some((w1, _)) if wmode1 => w1,
+            _ => self.width,
+        }
+    }
+
+    /// Where the glyph's origin goes in user space, for current point `at`
+    /// and `FontMatrix` `font_matrix`: at the current point, or v before
+    /// it when set vertically (PLRM 5.4).
+    fn origin(&self, font_matrix: &Matrix, at: (f64, f64), wmode1: bool) -> (f64, f64) {
+        match self.mode1 {
+            Some((_, v)) if wmode1 => {
+                let (dx, dy) = font_matrix.transform_delta(v.0, v.1);
+                (at.0 - dx, at.1 - dy)
+            }
+            _ => at,
+        }
+    }
+}
+
+/// A font whose glyphs a procedure builds: a Type 3 font (PLRM 5.7), or a
+/// Type 1 CIDFont, "the CIDFont analog to Type 3 base fonts" (PLRM
+/// 5.11.3), whose `BuildGlyph` is given a CID.
+struct ProcFont {
+    obj: PsObject,
+    entity: EntityId,
+    build_proc: PsObject,
+    kind: Type3BuildProc,
+    /// Its `FontMatrix`, as it was when the show began.
+    matrix: Matrix,
+}
+
+impl ProcFont {
+    /// The current font, which builds its glyphs by procedure.
+    fn current(ctx: &Context) -> Result<Self, PsError> {
+        let obj = ctx.gstate.current_font.ok_or(PsError::InvalidFont)?;
+        let PsValue::Dict(entity) = obj.value else {
+            return Err(PsError::InvalidFont);
+        };
+        let (build_proc, kind) = if is_cidfont(ctx, entity) {
+            // A Type 1 CIDFont has a BuildGlyph and no BuildChar (PLRM
+            // Table 5.16).
+            let build_proc = ctx
+                .dicts
+                .get(entity, &DictKey::Name(ctx.name_cache.n_build_glyph))
+                .filter(|p| p.flags.is_executable() && p.is_array_type())
+                .ok_or(PsError::InvalidFont)?;
+            (build_proc, Type3BuildProc::Glyph)
+        } else {
+            resolve_type3_build_proc(ctx, entity)?
+        };
+        let matrix = match ctx
+            .dicts
+            .get(entity, &DictKey::Name(ctx.name_cache.n_font_matrix))
+            .map(|o| o.value)
+        {
+            Some(PsValue::Array { entity, start, len }) if len == 6 => {
+                let m = ctx
+                    .arrays
+                    .get(entity, start, len)
+                    .iter()
+                    .map(|v| v.as_f64().ok_or(PsError::InvalidFont))
+                    .collect::<Result<Vec<f64>, _>>()?;
+                Matrix::new(m[0], m[1], m[2], m[3], m[4], m[5])
+            }
+            _ => return Err(PsError::InvalidFont),
+        };
+        Ok(Self {
+            obj,
+            entity,
+            build_proc,
+            kind,
+            matrix,
+        })
+    }
+}
+
+/// What a glyph procedure is asked to build.
+#[derive(Clone, Copy)]
+enum ProcGlyph {
+    /// A Type 3 font's character code: `BuildChar` is given the code,
+    /// `BuildGlyph` its name in the `Encoding`.
+    Code(u8),
+    /// A Type 3 font's character code `code`, built while a CIDFont shown
+    /// in its procedure shows CID `cid` ([`Context::cshow_pending_cid`]):
+    /// the PLRM 5.11.4 case of a CMap selecting a CID in a Type 3
+    /// descendant. The glyph is the CID's, so it is kept by the CID.
+    Type3Cid { code: u8, cid: i32 },
+    /// A glyph name of a Type 3 font, which `glyphshow` shows: a
+    /// `BuildGlyph` is given it, a `BuildChar` the code `Encoding` gives it
+    /// at, else `.notdef`'s (PLRM, `glyphshow`).
+    Name(stet_core::object::NameId),
+    /// A Type 1 CIDFont's CID, which its `BuildGlyph` is given.
+    Cid(i32),
+}
+
+impl ProcGlyph {
+    /// Character code `code` of a Type 3 font: built for the CID pending,
+    /// if one is.
+    fn of_code(ctx: &Context, code: u8) -> Self {
+        match ctx.cshow_pending_cid {
+            Some(cid) => Self::Type3Cid { code, cid },
+            None => Self::Code(code),
+        }
+    }
+
+    /// The procedure's operand above the font dictionary, and the key the
+    /// glyph is cached under.
+    fn operand(self, ctx: &Context, font: &ProcFont) -> Result<(PsObject, Type3CacheKey), PsError> {
+        Ok(match self {
+            Self::Code(code) => (
+                type3_build_operand(ctx, font.entity, font.kind, code),
+                Type3CacheKey::Code(code),
+            ),
+            Self::Type3Cid { code, cid } => (
+                type3_build_operand(ctx, font.entity, font.kind, code),
+                Type3CacheKey::Cid(cid),
+            ),
+            Self::Name(name) => match font.kind {
+                Type3BuildProc::Glyph => (PsObject::name_lit(name), Type3CacheKey::Name(name)),
+                Type3BuildProc::Char => {
+                    let code = encoding_code_for_name(ctx, font.entity, name)
+                        .or_else(|| {
+                            encoding_code_for_name(ctx, font.entity, ctx.name_cache.n_notdef)
+                        })
+                        .ok_or(PsError::InvalidFont)?;
+                    (PsObject::int(code as i32), Type3CacheKey::Code(code))
+                }
+            },
+            Self::Cid(cid) => (PsObject::int(cid), Type3CacheKey::Cid(cid)),
+        })
+    }
+
+    /// The character code it is, which `widthshow` compares and text
+    /// extraction records: none for a name or a CIDFont's CID.
+    fn code(self) -> Option<u8> {
+        match self {
+            Self::Code(code) | Self::Type3Cid { code, .. } => Some(code),
+            Self::Name(_) | Self::Cid(_) => None,
+        }
+    }
+}
+
+/// Draw `glyph` of procedure font `font` for current point `at` in user
+/// space, under `ctm`, from the cache or by its procedure; with `charpath`
+/// its outline goes into the current path instead, and the procedure runs
+/// every time. In writing mode 1 (`wmode1`) a glyph with mode-1 metrics is
+/// set vertically. Returns what the procedure declared.
+fn proc_glyph(
+    ctx: &mut Context,
+    font: &ProcFont,
+    glyph: ProcGlyph,
+    at: (f64, f64),
+    ctm: &Matrix,
+    charpath: bool,
+    wmode1: bool,
+) -> Result<Type3Metrics, PsError> {
+    let (operand, key) = glyph.operand(ctx, font)?;
+    let cached = if charpath {
+        None
+    } else {
+        type3_cache_get(ctx, font.entity, key, ctm)
+    };
+    match cached {
+        Some(cg) => {
+            let metrics = Type3Metrics::of(&cg);
+            let origin = metrics.origin(&font.matrix, at, wmode1);
+            replay_cached_type3(ctx, &cg, origin, ctm, charpath);
+            Ok(metrics)
+        }
+        None => build_type3_glyph(ctx, font, (operand, key, glyph), at, ctm, charpath, wmode1),
+    }
+}
+
+/// The spacing of a show that adds none.
+const NO_SPACING: Spacing = Spacing {
+    ax: 0.0,
+    ay: 0.0,
+    width_char: -1,
+    cx: 0.0,
+    cy: 0.0,
+};
+
+/// Show `glyphs` of the current font, a Type 3 font or a Type 1 CIDFont,
+/// from the current point, each from the cache or built by its procedure
+/// ([`proc_glyph`]), adding `spacing` as `ashow` and `widthshow` do, the
+/// latter comparing a character code. With `charpath` the glyphs'
+/// outlines go into the current path instead: the procedure runs, and
+/// what it would paint becomes the path (PLRM, `charpath`). In writing
+/// mode 1 (`wmode1`) a glyph with mode-1 metrics is set vertically.
+/// `cid_text` is where a CID's text comes from.
+fn show_proc_glyphs(
+    ctx: &mut Context,
+    glyphs: &[ProcGlyph],
+    spacing: &Spacing,
+    charpath: bool,
+    wmode1: bool,
+    cid_text: text_record::CidText,
+) -> Result<(), PsError> {
+    let font = ProcFont::current(ctx)?;
+    let (dev_cpx, dev_cpy) = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
+    let ctm = ctx.gstate.ctm;
+    let ictm = ctm.invert().ok_or(PsError::UndefinedResult)?;
+    let (mut cur_x, mut cur_y) = ictm.transform_point(dev_cpx, dev_cpy);
+
+    for &glyph in glyphs {
+        let metrics = proc_glyph(ctx, &font, glyph, (cur_x, cur_y), &ctm, charpath, wmode1)?;
+        let (adv_x, adv_y) = metrics.advance(wmode1);
+        let (wx, wy) = font.matrix.transform_delta(adv_x, adv_y);
+        if !charpath && ctx.text_capture.is_some() {
+            let (code, text) = match glyph {
+                ProcGlyph::Cid(cid) => (
+                    cid as u32,
+                    text_record::GlyphText::Cid {
+                        cid,
+                        source: cid_text,
+                    },
+                ),
+                ProcGlyph::Name(name) => (0, text_record::GlyphText::Name(name)),
+                ProcGlyph::Code(code) | ProcGlyph::Type3Cid { code, .. } => (
+                    code as u32,
+                    match encoding_name_for_code(ctx, font.entity, code) {
+                        Some(id) => text_record::GlyphText::Name(id),
+                        None => text_record::GlyphText::None,
+                    },
+                ),
+            };
+            text_record::record_glyph(
+                ctx,
+                text_record::Glyph {
+                    font: font.entity,
+                    glyph_space: font.matrix,
+                    metrics: text_record::GlyphMetrics::Type3 {
+                        glyph_box: metrics.bbox,
+                    },
+                    code,
+                    text,
+                    origin: (cur_x, cur_y),
+                    width: (wx, wy),
+                    vertical: metrics.vertical(wmode1),
+                },
+            );
+        }
+        cur_x += wx + spacing.ax;
+        cur_y += wy + spacing.ay;
+        if glyph
+            .code()
+            .is_some_and(|code| i64::from(code) == spacing.width_char)
+        {
+            cur_x += spacing.cx;
+            cur_y += spacing.cy;
+        }
+    }
+
+    ctx.gstate.current_point = Some(ctm.transform_point(cur_x, cur_y));
+    Ok(())
+}
+
+/// The width of `glyphs` of the current font, a Type 3 font or a Type 1
+/// CIDFont, in its user space. A glyph has no width but what its procedure
+/// hands `setcachedevice` or `setcharwidth`, so one not cached is built off
+/// the page: its marks are taken off the display list again (PLRM:
+/// `stringwidth` does not mark the page). No current point is needed.
+fn measure_proc_glyphs(
+    ctx: &mut Context,
+    glyphs: &[ProcGlyph],
+    wmode1: bool,
+) -> Result<(f64, f64), PsError> {
+    let font = ProcFont::current(ctx)?;
+    let ctm = ctx.gstate.ctm;
+    let (mut total_wx, mut total_wy) = (0.0, 0.0);
+    for &glyph in glyphs {
+        let (operand, key) = glyph.operand(ctx, &font)?;
+        let metrics = match type3_cached(ctx, font.entity, key).map(Type3Metrics::of) {
+            Some(metrics) => metrics,
+            None => {
+                let dl_start = ctx.current_display_list().len();
+                let built = build_type3_glyph(
+                    ctx,
+                    &font,
+                    (operand, key, glyph),
+                    (0.0, 0.0),
+                    &ctm,
+                    false,
+                    wmode1,
+                );
+                let _ = ctx.current_display_list_mut().split_off(dl_start);
+                built?
+            }
+        };
+        let (adv_x, adv_y) = metrics.advance(wmode1);
+        let (wx, wy) = font.matrix.transform_delta(adv_x, adv_y);
+        total_wx += wx;
+        total_wy += wy;
+    }
+    Ok((total_wx, total_wy))
 }
 
 /// Inside the `gsave` a Type 3 glyph procedure runs in: move to the glyph's
@@ -4086,31 +4588,31 @@ fn enter_glyph_space(
     Ok(())
 }
 
-/// Run one Type 3 glyph's build procedure at `(cur_x, cur_y)` in user space.
+/// Run the build procedure of `font` for one glyph, with the glyph's
+/// current point at `at` in user space: its operand and cache key, and
+/// what it is.
 ///
 /// The procedure runs inside a gsave/grestore with the current position and
-/// `FontMatrix` concatenated, is handed the font dict plus `operand`, and
+/// `FontMatrix` concatenated, is handed the font dict plus the operand, and
 /// declares its own width via `setcachedevice`/`setcharwidth`. Glyphs built
-/// with `setcachedevice` are cached under `key`; `setcharwidth` glyphs are
-/// defined as uncacheable and are not.
+/// with `setcachedevice` are cached under the key; `setcharwidth` glyphs are
+/// defined as uncacheable and are not. In writing mode 1 (`wmode1`),
+/// `setcachedevice2` moves the glyph's origin to v before the current point
+/// ([`Context::glyph_vertical`]). A CID pending stays so only for the
+/// glyph built for it ([`ProcGlyph::Type3Cid`]).
 ///
 /// In `charpath` mode the marks are taken back off the display list and
 /// appended to the current path instead of reaching the page.
 ///
-/// Returns the width and bounding box the procedure declared, in glyph
-/// space.
-#[expect(clippy::too_many_arguments)]
+/// Returns the metrics the procedure declared, in glyph space.
 fn build_type3_glyph(
     ctx: &mut Context,
-    font_obj: PsObject,
-    font_entity: EntityId,
-    build_proc: PsObject,
-    operand: PsObject,
-    key: Type3CacheKey,
-    cur_x: f64,
-    cur_y: f64,
+    font: &ProcFont,
+    (operand, key, glyph): (PsObject, Type3CacheKey, ProcGlyph),
+    at: (f64, f64),
     ctm: &Matrix,
     charpath: bool,
+    wmode1: bool,
 ) -> Result<Type3Metrics, PsError> {
     // What a glyph being built around this one has declared so far, put
     // back afterwards: its procedure may show a font whose glyphs are built
@@ -4125,14 +4627,12 @@ fn build_type3_glyph(
     // Record display list position before the build procedure (on the active
     // emit target, which may be a transparency group's list).
     let dl_start = ctx.current_display_list().len();
-    // Record device-space origin for cache
-    let (origin_dev_x, origin_dev_y) = ctm.transform_point(cur_x, cur_y);
 
     let outer_depth = ctx.gstate_stack.len();
     crate::graphics_state_ops::op_gsave(ctx)?;
     let mut captured = None;
-    let build_result = enter_glyph_space(ctx, font_entity, font_obj, operand, Some((cur_x, cur_y)))
-        .and_then(|()| {
+    let build_result =
+        enter_glyph_space(ctx, font.entity, font.obj, operand, Some(at)).and_then(|()| {
             // Execute the procedure synchronously. In charpath mode the
             // painting operators divert their paths into
             // `charpath_capture` instead of marking the page; anything
@@ -4148,7 +4648,17 @@ fn build_type3_glyph(
             // What the procedure shows draws the glyph; the glyph itself
             // is the text, recorded by the caller.
             let suspended = text_record::suspend(ctx);
-            let result = ctx.exec_sync(build_proc);
+            let outer_vertical = std::mem::replace(&mut ctx.glyph_vertical, wmode1);
+            let outer_pending = match glyph {
+                ProcGlyph::Type3Cid { .. } => None,
+                _ => Some((ctx.cshow_pending_cid.take(), ctx.cshow_pending_code.take())),
+            };
+            let result = ctx.exec_sync(font.build_proc);
+            if let Some((cid, code)) = outer_pending {
+                ctx.cshow_pending_cid = cid;
+                ctx.cshow_pending_code = code;
+            }
+            ctx.glyph_vertical = outer_vertical;
             text_record::resume(ctx, suspended);
             if charpath {
                 captured = std::mem::replace(&mut ctx.charpath_capture, outer_capture);
@@ -4160,9 +4670,12 @@ fn build_type3_glyph(
     let restored =
         crate::graphics_state_ops::end_procedure_gsave(ctx, outer_depth, build_result.is_ok());
 
-    // Get char width set by setcachedevice/setcharwidth during the procedure
-    let char_width = ctx.char_width.take().unwrap_or((0.0, 0.0));
-    let bbox = ctx.char_bbox.take();
+    // The metrics set by setcachedevice/setcharwidth during the procedure
+    let metrics = Type3Metrics {
+        width: ctx.char_width.take().unwrap_or((0.0, 0.0)),
+        bbox: ctx.char_bbox.take(),
+        mode1: ctx.char_width_mode1.take(),
+    };
     let cache_mode = ctx.char_cache_mode.take();
     (
         ctx.char_width,
@@ -4189,18 +4702,25 @@ fn build_type3_glyph(
     // for `charpath` painted into the path, not the page, so it has no
     // marks to cache.
     if !charpath && cache_mode == Some(Type3CacheMode::Cache) {
-        let elements: Vec<DisplayElement> = match &drained {
-            Some(elements) => elements.clone(),
-            None => ctx.current_display_list().elements_from(dl_start).to_vec(),
-        };
-        let mut cached =
-            CachedType3Glyph::new(elements, origin_dev_x, origin_dev_y, char_width, bbox);
+        let elements: Vec<DisplayElement> =
+            ctx.current_display_list().elements_from(dl_start).to_vec();
+        // Where the glyph's origin went, in device space.
+        let origin = metrics.origin(&font.matrix, at, wmode1);
+        let (origin_dev_x, origin_dev_y) = ctm.transform_point(origin.0, origin.1);
+        let mut cached = CachedType3Glyph::new(
+            elements,
+            origin_dev_x,
+            origin_dev_y,
+            metrics.width,
+            metrics.bbox,
+        );
+        cached.mode1 = metrics.mode1;
         cached.device_matrix = linear_part(ctm);
         // The procedure's graphics state is undone, so the clip now is the
         // one the glyph was drawn inside.
         let outer = crate::graphics_state_ops::device_clip_regions(ctx);
         cached.clip_restores = lift_clip_restores(&mut cached.elements, &outer);
-        type3_cache_put(ctx, font_entity, key, cached);
+        type3_cache_put(ctx, font.entity, key, cached);
     }
 
     if let Some(elements) = drained {
@@ -4209,10 +4729,7 @@ fn build_type3_glyph(
         append_charpath_segments(ctx, segments);
     }
 
-    Ok(Type3Metrics {
-        width: char_width,
-        bbox,
-    })
+    Ok(metrics)
 }
 
 /// Run a Type 3 font's BuildChar/BuildGlyph procedure over `bytes`.
@@ -4233,106 +4750,25 @@ fn render_show_type3(
     cy: f64,
     charpath: bool,
 ) -> Result<(), PsError> {
-    let font_obj = ctx.gstate.current_font.ok_or(PsError::InvalidFont)?;
-    let font_entity = match font_obj.value {
-        PsValue::Dict(e) => e,
-        _ => return Err(PsError::InvalidFont),
+    let glyphs: Vec<ProcGlyph> = bytes
+        .iter()
+        .map(|&code| ProcGlyph::of_code(ctx, code))
+        .collect();
+    let spacing = Spacing {
+        ax: extra_ax,
+        ay: extra_ay,
+        width_char,
+        cx,
+        cy,
     };
-
-    let (build_proc, build_kind) = resolve_type3_build_proc(ctx, font_entity)?;
-
-    // Get FontMatrix
-    let fm_obj = ctx
-        .dicts
-        .get(font_entity, &DictKey::Name(ctx.name_cache.n_font_matrix))
-        .ok_or(PsError::InvalidFont)?;
-    let font_matrix = match fm_obj.value {
-        PsValue::Array { entity, start, len } => {
-            let elems = ctx.arrays.get(entity, start, len);
-            Matrix::new(
-                elems[0].as_f64().ok_or(PsError::InvalidFont)?,
-                elems[1].as_f64().ok_or(PsError::InvalidFont)?,
-                elems[2].as_f64().ok_or(PsError::InvalidFont)?,
-                elems[3].as_f64().ok_or(PsError::InvalidFont)?,
-                elems[4].as_f64().ok_or(PsError::InvalidFont)?,
-                elems[5].as_f64().ok_or(PsError::InvalidFont)?,
-            )
-        }
-        _ => return Err(PsError::InvalidFont),
-    };
-
-    // Inverse-transform device-space current_point to user space
-    let (dev_cpx, dev_cpy) = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
-    let ictm = ctx.gstate.ctm.invert().ok_or(PsError::UndefinedResult)?;
-    let (mut cur_x, mut cur_y) = ictm.transform_point(dev_cpx, dev_cpy);
-
-    let ctm = ctx.gstate.ctm;
-
-    // Render each character synchronously. `charpath` runs the glyph's
-    // procedure every time, for its path: the cache holds marks, which a
-    // path painted with a stroke or an image doesn't come back from.
-    for &byte in bytes {
-        let key = Type3CacheKey::Code(byte);
-        let cached = if charpath {
-            None
-        } else {
-            type3_cache_get(ctx, font_entity, key, &ctm)
-        };
-        let metrics = match cached {
-            Some(cg) => replay_cached_type3(ctx, &cg, cur_x, cur_y, &ctm, charpath),
-            None => {
-                let operand = type3_build_operand(ctx, font_entity, build_kind, byte);
-                build_type3_glyph(
-                    ctx,
-                    font_obj,
-                    font_entity,
-                    build_proc,
-                    operand,
-                    key,
-                    cur_x,
-                    cur_y,
-                    &ctm,
-                    charpath,
-                )?
-            }
-        };
-
-        let (wx, wy) = font_matrix.transform_delta(metrics.width.0, metrics.width.1);
-        if !charpath && ctx.text_capture.is_some() {
-            let text = match encoding_name_for_code(ctx, font_entity, byte) {
-                Some(id) => text_record::GlyphText::Name(id),
-                None => text_record::GlyphText::None,
-            };
-            text_record::record_glyph(
-                ctx,
-                text_record::Glyph {
-                    font: font_entity,
-                    glyph_space: font_matrix,
-                    metrics: text_record::GlyphMetrics::Type3 {
-                        glyph_box: metrics.bbox,
-                    },
-                    code: byte as u32,
-                    text,
-                    origin: (cur_x, cur_y),
-                    width: (wx, wy),
-                    vertical: false,
-                },
-            );
-        }
-        cur_x += wx + extra_ax;
-        cur_y += wy + extra_ay;
-
-        if byte as i64 == width_char {
-            cur_x += cx;
-            cur_y += cy;
-        }
-    }
-
-    // Update device-space current_point
-    let (dev_x, dev_y) = ctm.transform_point(cur_x, cur_y);
-    ctx.gstate.current_point = Some((dev_x, dev_y));
-
-    Ok(())
+    show_proc_glyphs(
+        ctx,
+        &glyphs,
+        &spacing,
+        charpath,
+        false,
+        text_record::CidText::default(),
+    )
 }
 
 /// `glyphshow` for a Type 3 font.
@@ -4349,54 +4785,32 @@ fn render_show_type3(
 /// not present either, an invalidfont error occurs."
 fn glyphshow_type3(
     ctx: &mut Context,
-    font_obj: PsObject,
     font_entity: EntityId,
     glyph_name_id: stet_core::object::NameId,
 ) -> Result<(), PsError> {
-    let (build_proc, build_kind) = resolve_type3_build_proc(ctx, font_entity)?;
-
-    let (operand, key) = match build_kind {
-        Type3BuildProc::Glyph => (
-            PsObject::name_lit(glyph_name_id),
-            Type3CacheKey::Name(glyph_name_id),
-        ),
-        Type3BuildProc::Char => {
-            let code = encoding_code_for_name(ctx, font_entity, glyph_name_id)
-                .or_else(|| encoding_code_for_name(ctx, font_entity, ctx.name_cache.n_notdef))
-                .ok_or(PsError::InvalidFont)?;
-            (PsObject::int(code as i32), Type3CacheKey::Code(code))
-        }
-    };
-
-    let font_matrix = read_font_matrix(ctx, font_entity);
-
-    // Inverse-transform device-space current_point to user space
+    let font = ProcFont::current(ctx)?;
     let (dev_cpx, dev_cpy) = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
-    let ictm = ctx.gstate.ctm.invert().ok_or(PsError::UndefinedResult)?;
-    let (cur_x, cur_y) = ictm.transform_point(dev_cpx, dev_cpy);
     let ctm = ctx.gstate.ctm;
+    let ictm = ctm.invert().ok_or(PsError::UndefinedResult)?;
+    let (cur_x, cur_y) = ictm.transform_point(dev_cpx, dev_cpy);
 
-    let metrics = match type3_cache_get(ctx, font_entity, key, &ctm) {
-        Some(cg) => replay_cached_type3(ctx, &cg, cur_x, cur_y, &ctm, false),
-        None => build_type3_glyph(
-            ctx,
-            font_obj,
-            font_entity,
-            build_proc,
-            operand,
-            key,
-            cur_x,
-            cur_y,
-            &ctm,
-            false,
-        )?,
-    };
+    let metrics = proc_glyph(
+        ctx,
+        &font,
+        ProcGlyph::Name(glyph_name_id),
+        (cur_x, cur_y),
+        &ctm,
+        false,
+        false,
+    )?;
 
-    let (wx, wy) = font_matrix.transform_delta(metrics.width.0, metrics.width.1);
+    let (wx, wy) = font
+        .matrix
+        .transform_delta(metrics.width.0, metrics.width.1);
     record_glyphshow(
         ctx,
         font_entity,
-        &font_matrix,
+        &font.matrix,
         text_record::GlyphMetrics::Type3 {
             glyph_box: metrics.bbox,
         },
@@ -4509,10 +4923,12 @@ fn measure_string_width(ctx: &mut Context, bytes: &[u8]) -> Result<(f64, f64), P
         return measure_cid_run(ctx, font_entity_id, wmode, &Matrix::identity(), &[cid]);
     }
     if font_type == 0 || font_type == 42 {
-        return measure_string_width_composite(ctx, font_entity_id, bytes);
+        return as_root(ctx, font_type == 0, |ctx| {
+            measure_string_width_composite(ctx, font_entity_id, bytes)
+        });
     }
     if font_type == 3 {
-        return measure_string_width_type3(ctx, font_entity_id, bytes);
+        return measure_string_width_type3(ctx, bytes);
     }
 
     let info = get_font_info(ctx)?;
@@ -4606,7 +5022,9 @@ fn render_charpath(ctx: &mut Context, bytes: &[u8]) -> Result<(), PsError> {
         return charpath_cid_run(ctx, font_entity_id, wmode, &Matrix::identity(), &[cid]);
     }
     if font_type == 0 || font_type == 42 {
-        return render_charpath_composite(ctx, font_entity_id, bytes);
+        return as_root(ctx, font_type == 0, |ctx| {
+            render_charpath_composite(ctx, font_entity_id, bytes)
+        });
     }
     if font_type == 3 {
         // No character can equal -1, so no widthshow adjustment applies.
@@ -4709,64 +5127,12 @@ fn render_charpath(ctx: &mut Context, bytes: &[u8]) -> Result<(), PsError> {
 ///
 /// Unlike the show path this needs no current point, because `stringwidth`
 /// returns a displacement rather than moving anything.
-fn measure_string_width_type3(
-    ctx: &mut Context,
-    font_entity: EntityId,
-    bytes: &[u8],
-) -> Result<(f64, f64), PsError> {
-    let font_obj = ctx.gstate.current_font.ok_or(PsError::InvalidFont)?;
-    let (build_proc, build_kind) = resolve_type3_build_proc(ctx, font_entity)?;
-    let font_matrix = read_font_matrix(ctx, font_entity);
-
-    let mut total_wx = 0.0;
-    let mut total_wy = 0.0;
-
-    for &byte in bytes {
-        // A glyph already shown has its width cached; re-running the
-        // procedure would recompute the same number the slow way.
-        let cached = ctx
-            .glyph_caches
-            .get(&font_entity)
-            .and_then(|gc| gc.by_charcode.get(&byte))
-            .map(|cg| cg.width);
-
-        let (cw_x, cw_y) = match cached {
-            Some(w) => w,
-            None => {
-                ctx.char_width = None;
-                ctx.char_width_mode1 = None;
-                ctx.char_cache_mode = None;
-
-                let dl_start = ctx.current_display_list().len();
-
-                let operand = type3_build_operand(ctx, font_entity, build_kind, byte);
-                let outer_depth = ctx.gstate_stack.len();
-                crate::graphics_state_ops::op_gsave(ctx)?;
-                let build_result = enter_glyph_space(ctx, font_entity, font_obj, operand, None)
-                    .and_then(|()| ctx.exec_sync(build_proc));
-
-                // Unwind the gsave, with any the procedure left unmatched,
-                // and drop the marks before propagating, so a failing glyph
-                // procedure can't leave either behind.
-                let restored = crate::graphics_state_ops::end_procedure_gsave(
-                    ctx,
-                    outer_depth,
-                    build_result.is_ok(),
-                );
-                let _ = ctx.current_display_list_mut().split_off(dl_start);
-                build_result?;
-                restored?;
-
-                ctx.char_width.take().unwrap_or((0.0, 0.0))
-            }
-        };
-
-        let (wx, wy) = font_matrix.transform_delta(cw_x, cw_y);
-        total_wx += wx;
-        total_wy += wy;
-    }
-
-    Ok((total_wx, total_wy))
+fn measure_string_width_type3(ctx: &mut Context, bytes: &[u8]) -> Result<(f64, f64), PsError> {
+    let glyphs: Vec<ProcGlyph> = bytes
+        .iter()
+        .map(|&code| ProcGlyph::of_code(ctx, code))
+        .collect();
+    measure_proc_glyphs(ctx, &glyphs, false)
 }
 
 /// The width of CIDs `cids` in CIDFont `cidfont_entity`, a descendant of a
@@ -4778,6 +5144,13 @@ fn measure_cid_run(
     type0_fm: &Matrix,
     cids: &[i32],
 ) -> Result<(f64, f64), PsError> {
+    if is_proc_cidfont(ctx, cidfont_entity) {
+        let glyphs: Vec<ProcGlyph> = cids.iter().map(|&cid| ProcGlyph::Cid(cid)).collect();
+        let (wx, wy) = in_descendant(ctx, PsObject::dict(cidfont_entity), type0_fm, |ctx| {
+            measure_proc_glyphs(ctx, &glyphs, wmode == 1)
+        })?;
+        return Ok(type0_fm.transform_delta(wx, wy));
+    }
     let cidfont_fm = read_font_matrix(ctx, cidfont_entity);
 
     let has_sfnts = ctx
@@ -4853,7 +5226,7 @@ fn measure_base_run(
     };
     let glyphs: Vec<BaseGlyph> = codes
         .iter()
-        .map(|c| base_glyph(ctx, desc_entity, c.target.selector))
+        .map(|c| base_glyph(ctx, desc_entity, c))
         .collect();
     let (mut total_wx, mut total_wy) = (0.0, 0.0);
     for run in glyphs.chunk_by(|a, b| matches!((a, b), (BaseGlyph::Code(_), BaseGlyph::Code(_)))) {
@@ -4863,7 +5236,7 @@ fn measure_base_run(
                     .iter()
                     .filter_map(|g| match g {
                         BaseGlyph::Code(c) => Some(*c),
-                        BaseGlyph::Name(_) => None,
+                        _ => None,
                     })
                     .collect();
                 let saved = ctx.gstate.current_font.replace(desc);
@@ -4872,6 +5245,14 @@ fn measure_base_run(
                 width?
             }
             BaseGlyph::Name(name) => glyphshow_off_page(ctx, desc, desc_entity, name)?,
+            BaseGlyph::Cid { code, cid } => {
+                let saved = ctx.gstate.current_font.replace(desc);
+                let width = with_pending_cid(ctx, cid, u32::from(code), |ctx| {
+                    measure_string_width(ctx, &[code])
+                });
+                ctx.gstate.current_font = saved;
+                width?
+            }
         };
         total_wx += wx;
         total_wy += wy;
@@ -4893,7 +5274,7 @@ fn glyphshow_off_page(
     let saved_font = ctx.gstate.current_font.replace(desc);
     let capture = ctx.text_capture.take();
     let dl_start = ctx.current_display_list().len();
-    let result = render_glyphshow(ctx, desc, desc_entity, name);
+    let result = render_glyphshow(ctx, desc_entity, name);
     let _ = ctx.current_display_list_mut().split_off(dl_start);
     let end = ctx.gstate.current_point;
     ctx.text_capture = capture;
@@ -5003,6 +5384,19 @@ fn charpath_cid_run(
     type0_fm: &Matrix,
     cids: &[i32],
 ) -> Result<(), PsError> {
+    if is_proc_cidfont(ctx, cidfont_entity) {
+        let glyphs: Vec<ProcGlyph> = cids.iter().map(|&cid| ProcGlyph::Cid(cid)).collect();
+        return in_descendant(ctx, PsObject::dict(cidfont_entity), type0_fm, |ctx| {
+            show_proc_glyphs(
+                ctx,
+                &glyphs,
+                &NO_SPACING,
+                true,
+                wmode == 1,
+                Default::default(),
+            )
+        });
+    }
     let type0_fm = *type0_fm;
     let cidfont_fm = read_font_matrix(ctx, cidfont_entity);
     let (dev_cpx, dev_cpy) = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
@@ -5081,7 +5475,7 @@ fn charpath_base_run(
     };
     let glyphs: Vec<BaseGlyph> = codes
         .iter()
-        .map(|c| base_glyph(ctx, desc_entity, c.target.selector))
+        .map(|c| base_glyph(ctx, desc_entity, c))
         .collect();
     for run in glyphs.chunk_by(|a, b| matches!((a, b), (BaseGlyph::Code(_), BaseGlyph::Code(_)))) {
         match run[0] {
@@ -5090,16 +5484,23 @@ fn charpath_base_run(
                     .iter()
                     .filter_map(|g| match g {
                         BaseGlyph::Code(c) => Some(*c),
-                        BaseGlyph::Name(_) => None,
+                        _ => None,
                     })
                     .collect();
                 in_descendant(ctx, desc, type0_fm, |ctx| render_charpath(ctx, &bytes))?;
+            }
+            BaseGlyph::Cid { code, cid } => {
+                in_descendant(ctx, desc, type0_fm, |ctx| {
+                    with_pending_cid(ctx, cid, u32::from(code), |ctx| {
+                        render_charpath(ctx, &[code])
+                    })
+                })?;
             }
             BaseGlyph::Name(name) => {
                 let capture = ctx.text_capture.take();
                 let dl_start = ctx.current_display_list().len();
                 let result = in_descendant(ctx, desc, type0_fm, |ctx| {
-                    render_glyphshow(ctx, desc, desc_entity, name)
+                    render_glyphshow(ctx, desc_entity, name)
                 });
                 let marks = ctx.current_display_list_mut().split_off(dl_start);
                 ctx.text_capture = capture;
@@ -5294,14 +5695,29 @@ fn render_show_displaced(
 
     // Per-character Text emission happens inside each handler's character loop
 
+    if is_cidfont(ctx, font_entity_check) {
+        let (target, text_cidfont, wmode, code) =
+            pending_cid_target(ctx, font_obj, font_entity_check)?;
+        return show_cid_run_displaced(
+            ctx,
+            target,
+            (font_entity_check, text_cidfont),
+            wmode,
+            &Matrix::identity(),
+            &[code],
+            (displacements, 0, &mode),
+        );
+    }
     if font_type == 2 {
         return render_show_displaced_type2(ctx, font_entity_check, bytes, displacements, mode);
     }
     if font_type == 0 || font_type == 42 {
-        return render_show_displaced_composite(ctx, font_entity_check, bytes, displacements, mode);
+        return as_root(ctx, font_type == 0, |ctx| {
+            render_show_displaced_composite(ctx, font_entity_check, bytes, displacements, mode)
+        });
     }
     if font_type == 3 {
-        return render_show_displaced_type3(ctx, font_entity_check, bytes, displacements, mode);
+        return render_show_displaced_type3(ctx, bytes, displacements, mode);
     }
 
     let info = get_font_info(ctx)?;
@@ -5566,7 +5982,7 @@ fn render_show_displaced_composite(
                 Descendant::Cid(cidfont_entity) => show_cid_run_displaced(
                     ctx,
                     (font_entity, run[0].target.font),
-                    cidfont_entity,
+                    (cidfont_entity, cidfont_entity),
                     wmode,
                     &type0_fm,
                     run,
@@ -5580,14 +5996,17 @@ fn render_show_displaced_composite(
                         // Drawn as the base font draws it, then placed by
                         // its displacement, which is user space.
                         let start = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
-                        let glyph = base_glyph(ctx, base_entity, c.target.selector);
+                        let glyph = base_glyph(ctx, base_entity, c);
                         with_composite_codes(ctx, std::slice::from_ref(c), |ctx| {
                             in_descendant(ctx, base, &type0_fm, |ctx| match glyph {
                                 BaseGlyph::Code(code) => {
                                     render_show(ctx, &[code], 0.0, 0.0, -1, 0.0, 0.0)
                                 }
-                                BaseGlyph::Name(name) => {
-                                    render_glyphshow(ctx, base, base_entity, name)
+                                BaseGlyph::Name(name) => render_glyphshow(ctx, base_entity, name),
+                                BaseGlyph::Cid { code, cid } => {
+                                    with_pending_cid(ctx, cid, c.code, |ctx| {
+                                        render_show(ctx, &[code], 0.0, 0.0, -1, 0.0, 0.0)
+                                    })
                                 }
                             })
                         })?;
@@ -5736,13 +6155,33 @@ fn render_show_displaced_composite(
 fn show_cid_run_displaced(
     ctx: &mut Context,
     (font_entity, font_num): (EntityId, usize),
-    cidfont_entity: EntityId,
+    (cidfont_entity, text_cidfont): (EntityId, EntityId),
     wmode: i32,
     type0_fm: &Matrix,
     codes: &[ShownCode],
     (displacements, first, mode): (&[f64], usize, &DisplacementMode),
 ) -> Result<(), PsError> {
-    let (text_font, text_fm) = cid_text_font(ctx, font_entity, font_num, cidfont_entity)?;
+    if is_proc_cidfont(ctx, cidfont_entity) {
+        // Each glyph as it is shown, then placed by its displacement,
+        // which is user space.
+        let ictm = ctx.gstate.ctm.invert().ok_or(PsError::UndefinedResult)?;
+        for (k, c) in codes.iter().enumerate() {
+            let start = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
+            show_proc_cid_run(
+                ctx,
+                (font_entity, cidfont_entity, text_cidfont),
+                wmode,
+                type0_fm,
+                std::slice::from_ref(c),
+                &NO_SPACING,
+            )?;
+            let (mut x, mut y) = ictm.transform_point(start.0, start.1);
+            advance_by_displacement(&mut x, &mut y, displacements, first + k, mode);
+            ctx.gstate.current_point = Some(ctx.gstate.ctm.transform_point(x, y));
+        }
+        return Ok(());
+    }
+    let (text_font, text_fm) = cid_text_font(ctx, font_entity, font_num, text_cidfont)?;
     let type0_fm = *type0_fm;
     let (dev_cpx, dev_cpy) = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
     let ictm = ctx.gstate.ctm.invert().ok_or(PsError::UndefinedResult)?;
@@ -5874,76 +6313,27 @@ fn show_cid_run_displaced(
 /// uses the displacement values instead of the glyph width.
 fn render_show_displaced_type3(
     ctx: &mut Context,
-    font_entity: EntityId,
     bytes: &[u8],
     displacements: &[f64],
     mode: DisplacementMode,
 ) -> Result<(), PsError> {
-    let font_obj = ctx.gstate.current_font.ok_or(PsError::InvalidFont)?;
-
-    let (build_proc, build_kind) = resolve_type3_build_proc(ctx, font_entity)?;
-
-    let (dev_cpx, dev_cpy) = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
     let ictm = ctx.gstate.ctm.invert().ok_or(PsError::UndefinedResult)?;
-    let (mut cur_x, mut cur_y) = ictm.transform_point(dev_cpx, dev_cpy);
-
     for (i, &byte) in bytes.iter().enumerate() {
-        ctx.char_width = None;
-        ctx.char_bbox = None;
-
-        let operand = type3_build_operand(ctx, font_entity, build_kind, byte);
-        let outer_depth = ctx.gstate_stack.len();
-        crate::graphics_state_ops::op_gsave(ctx)?;
-        let build_result =
-            enter_glyph_space(ctx, font_entity, font_obj, operand, Some((cur_x, cur_y))).and_then(
-                |()| {
-                    // Execute the procedure synchronously. What it shows
-                    // draws the glyph; the glyph itself is the text, recorded
-                    // below.
-                    let suspended = text_record::suspend(ctx);
-                    let result = ctx.exec_sync(build_proc);
-                    text_record::resume(ctx, suspended);
-                    result
-                },
-            );
-        // Undo the gsave, and any the procedure left unmatched, whether or
-        // not it succeeded.
-        let restored =
-            crate::graphics_state_ops::end_procedure_gsave(ctx, outer_depth, build_result.is_ok());
-        build_result?;
-        restored?;
-
-        if ctx.text_capture.is_some() {
-            let font_matrix = read_font_matrix(ctx, font_entity);
-            let (wx, wy) = ctx.char_width.unwrap_or((0.0, 0.0));
-            let text = match encoding_name_for_code(ctx, font_entity, byte) {
-                Some(id) => text_record::GlyphText::Name(id),
-                None => text_record::GlyphText::None,
-            };
-            text_record::record_glyph(
-                ctx,
-                text_record::Glyph {
-                    font: font_entity,
-                    glyph_space: font_matrix,
-                    metrics: text_record::GlyphMetrics::Type3 {
-                        glyph_box: ctx.char_bbox,
-                    },
-                    code: byte as u32,
-                    text,
-                    origin: (cur_x, cur_y),
-                    width: font_matrix.transform_delta(wx, wy),
-                    vertical: false,
-                },
-            );
-        }
-
+        let start = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
+        let glyph = ProcGlyph::of_code(ctx, byte);
+        show_proc_glyphs(
+            ctx,
+            &[glyph],
+            &NO_SPACING,
+            false,
+            false,
+            text_record::CidText::default(),
+        )?;
         // Advance by displacement instead of glyph width
-        advance_by_displacement(&mut cur_x, &mut cur_y, displacements, i, &mode);
+        let (mut x, mut y) = ictm.transform_point(start.0, start.1);
+        advance_by_displacement(&mut x, &mut y, displacements, i, &mode);
+        ctx.gstate.current_point = Some(ctx.gstate.ctm.transform_point(x, y));
     }
-
-    let ctm = ctx.gstate.ctm;
-    let (dev_x, dev_y) = ctm.transform_point(cur_x, cur_y);
-    ctx.gstate.current_point = Some((dev_x, dev_y));
     Ok(())
 }
 

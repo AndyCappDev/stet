@@ -39,13 +39,17 @@ true setglobal
             /defineresource /invalidfont .error
         } if
 
-        % Validate FontType Value (0, 1, 2, 3, or 42)
+        % Validate FontType Value (0, 1, 2, 3 or 42, or a CIDFont's 9, 10
+        % or 11, which defineresource has inserted)
         /valid_font_type false def
         dup /FontType get
         dup 0 eq { /valid_font_type true def } if
         dup 1 eq { /valid_font_type true def } if
         dup 2 eq { /valid_font_type true def } if
         dup 3 eq { /valid_font_type true def } if
+        dup 9 eq { /valid_font_type true def } if
+        dup 10 eq { /valid_font_type true def } if
+        dup 11 eq { /valid_font_type true def } if
         42 eq { /valid_font_type true def } if
         valid_font_type not {
             end

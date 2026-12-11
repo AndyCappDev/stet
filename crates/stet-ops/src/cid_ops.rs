@@ -323,7 +323,28 @@ impl Type1CidFont {
     }
 }
 
-/// What `defineresource` adds to a CIDFontType 0 font that has no
+/// The `FontType` `definefont` and `defineresource` insert in a CIDFont
+/// (PLRM 3e Table 5.12): 9, 10, 11 or 32 for `CIDFontType` 0, 1, 2 or 4,
+/// replacing what is there, as a Type 2 CIDFont's 42 must be. Ghostscript
+/// does the same, in the dictionary it is given. Nothing for a dictionary
+/// with no `CIDFontType` or an unknown one. The write is copy-on-write, so
+/// `restore` takes it back.
+pub(crate) fn insert_cidfont_type(ctx: &mut Context, cidfont: EntityId) {
+    let font_type = match get_usize(ctx, cidfont, b"CIDFontType") {
+        Some(0) => 9,
+        Some(1) => 10,
+        Some(2) => 11,
+        Some(4) => 32,
+        _ => return,
+    };
+    let key = DictKey::Name(ctx.name_cache.n_font_type);
+    if ctx.dicts.get(cidfont, &key).and_then(|o| o.as_i32()) != Some(font_type) {
+        ctx.dict_put_cow(cidfont, key, PsObject::int(font_type));
+    }
+}
+
+/// What `defineresource` adds to a CIDFont: its `FontType`
+/// ([`insert_cidfont_type`]), and to a CIDFontType 0 font that has no
 /// `FontMatrix` of its own (PLRM 3e §5.11.1, "Type 0 CIDFonts"):
 /// a `FontMatrix` of `[.001 0 0 .001 0 0]`, "since Type 0 CIDFonts, like
 /// Type 1 fonts, are usually defined in terms of a 1000-unit glyph
@@ -345,6 +366,7 @@ impl Type1CidFont {
 /// matrix is allocated in the VM of the dictionary it is stored in, and the
 /// writes are copy-on-write, so `restore` takes them back.
 pub(crate) fn complete_cidfont(ctx: &mut Context, cidfont: EntityId) {
+    insert_cidfont_type(ctx, cidfont);
     if get_usize(ctx, cidfont, b"CIDFontType") != Some(0)
         || get(ctx, cidfont, b"FontMatrix").is_some()
     {

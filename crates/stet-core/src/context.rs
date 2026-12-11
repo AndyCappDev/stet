@@ -410,13 +410,31 @@ pub struct Context {
     // Type 3 cache mode: set by setcachedevice/setcharwidth during BuildChar
     pub char_cache_mode: Option<crate::glyph_cache::Type3CacheMode>,
 
-    // CID passed from cshow to nested show call for Type 0 composite fonts
+    /// The CID a `show` with a CIDFont current shows, whatever its string
+    /// holds, since a byte can't name a CID. Set while a `cshow` procedure
+    /// runs for a character that selected a CID, and while a Type 3
+    /// descendant builds the character a CMap selected a CID in it for
+    /// (PLRM 5.11.4: a `show` of a CIDFont in its procedure shows that
+    /// CID).
     pub cshow_pending_cid: Option<i32>,
-    /// The whole character code `cshow` selected [`Self::cshow_pending_cid`]
-    /// with. Its procedure sees only the code's last byte, but text
+    /// The whole character code [`Self::cshow_pending_cid`] was selected
+    /// with. The procedure sees only the code's last byte, but text
     /// extraction records the code a glyph was shown with — and for a
     /// `Uni…` CMap the code is the text.
     pub cshow_pending_code: Option<u32>,
+    /// Type 3 glyphs built for a CID, by (font, CID), as
+    /// [`GlyphCache::by_charcode`](crate::glyph_cache::GlyphCache::by_charcode)
+    /// keeps them by code: a Type 1 CIDFont's, whose procedure is given the
+    /// CID, and a Type 3 descendant's built for a CID a CMap selected in it,
+    /// which depend on the CID rather than on the code's last byte the
+    /// procedure is given.
+    pub type3_cid_glyphs:
+        rustc_hash::FxHashMap<(EntityId, i32), crate::glyph_cache::CachedType3Glyph>,
+    /// Whether the glyph procedure running sets its glyph vertically: in
+    /// writing mode 1, `setcachedevice2` moves the glyph's origin to its
+    /// vertical origin v, so that what the procedure paints afterwards is
+    /// placed as PLRM 5.4 places a vertical glyph.
+    pub glyph_vertical: bool,
     /// The character codes of a Type 0 font's string, for the glyphs its
     /// base-font descendant is about to show for them: text extraction
     /// records the code a glyph was shown with, which for a composite font
@@ -1521,6 +1539,8 @@ impl Context {
             font_snapshots: crate::font_snapshot::FontSnapshots::default(),
             char_cache_mode: None,
             cshow_pending_cid: None,
+            type3_cid_glyphs: rustc_hash::FxHashMap::default(),
+            glyph_vertical: false,
             composite_codes: std::collections::VecDeque::new(),
             cshow_pending_code: None,
             charpath_capture: None,
@@ -2070,6 +2090,8 @@ impl Context {
         let dict_mark = marks.dict_entities;
         let live_dict = |e: &EntityId| e.is_global() || e.raw_index() < dict_mark;
         self.glyph_caches.retain(|entity, _| live_dict(entity));
+        self.type3_cid_glyphs
+            .retain(|(entity, _), _| live_dict(entity));
         self.cmap_tables.retain(|entity, _| live_dict(entity));
         self.cid_glyphshow_fonts.retain(|cidfont, font| {
             live_dict(cidfont) && matches!(font.value, PsValue::Dict(e) if live_dict(&e))

@@ -34,6 +34,9 @@ pub fn op_definefont(ctx: &mut Context) -> Result<(), PsError> {
     ctx.o_stack.pop()?;
     ctx.o_stack.pop()?;
 
+    // A CIDFont gets its FontType (PLRM 3e Table 5.12).
+    crate::cid_ops::insert_cidfont_type(ctx, font_entity);
+
     // Assign FID if not present
     let fid_key = DictKey::Name(ctx.name_cache.n_fid);
     if ctx.dicts.get(font_entity, &fid_key).is_none() {

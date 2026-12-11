@@ -202,6 +202,13 @@ pub fn op_defineresource(ctx: &mut Context) -> Result<(), PsError> {
     {
         crate::cid_ops::complete_cidfont(ctx, cidfont);
     }
+    // `definefont`, which is `/Font defineresource`, inserts a CIDFont's
+    // FontType too (PLRM 3e Table 5.12).
+    if ctx.names.find(b"Font") == Some(cat_name)
+        && let PsValue::Dict(font) = ctx.o_stack.peek(1)?.value
+    {
+        crate::cid_ops::insert_cidfont_type(ctx, font);
+    }
 
     // Look up DefineResource in impl dict
     let def_key = DictKey::Name(ctx.name_cache.n_define_resource);

@@ -28,6 +28,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **CID-keyed fonts whose glyphs are built by procedure.** A Type 1
+  CIDFont, the CID-keyed counterpart of a Type 3 font, builds each glyph
+  with its `BuildGlyph` procedure, given the CID (PLRM 5.11.3); stet
+  raised `invalidfont` for every one. Every show operator, `stringwidth`,
+  `charpath`, `cshow` and `glyphshow` now take them, glyphs set with
+  `setcachedevice` are built once, and in vertical writing a glyph with
+  `setcachedevice2` metrics advances by w1 and is drawn from its vertical
+  origin. A Type 3 font that a CMap selects a CID in is given the code's
+  last byte, and a CIDFont its procedure shows shows that CID, as the
+  PLRM describes for fonts that stand in for base fonts in a composite
+  font; stet gave it `.notdef`. A CIDFont is now given the `FontType`
+  `defineresource` and `definefont` insert (PLRM Table 5.12): 9, 10 or 11
+  for CIDFontType 0, 1 or 2, replacing a Type 2 CIDFont's 42; it had
+  none. And `rootfont`, in the procedure of a composite font's
+  descendant, is the composite font rather than the descendant.
 - **A Type 3 glyph is drawn again at its size, and in its clip.**
   A glyph built with `setcachedevice` is kept and drawn again from its
   marks, which are in device space, and stet drew them again under any

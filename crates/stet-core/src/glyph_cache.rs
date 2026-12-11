@@ -33,6 +33,10 @@ pub struct CachedType3Glyph {
     /// The glyph's `setcachedevice` bounding box `[llx, lly, urx, ury]`, in
     /// glyph space.
     pub bbox: Option<[f64; 4]>,
+    /// The glyph's writing-mode-1 metrics from `setcachedevice2`, in glyph
+    /// space: the advance w1 and the vector v from its mode-0 origin to its
+    /// mode-1 origin. `None` when the glyph gave only mode-0 metrics.
+    pub mode1: Option<((f64, f64), (f64, f64))>,
     /// The linear part `[a b c d]` of the CTM the glyph was built under.
     /// Its marks are in device space, so they are replayed only under the
     /// same one: shown after a `scale` or a `rotate`, the glyph is built
@@ -67,6 +71,7 @@ impl CachedType3Glyph {
             origin_dev_y,
             width,
             bbox,
+            mode1: None,
             device_matrix: [1.0, 0.0, 0.0, 1.0],
             clip_restores: Vec::new(),
         }
