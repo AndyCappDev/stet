@@ -2244,6 +2244,9 @@ impl TransformExecutor<f64> for HandRolledChainStage1Gray {
 }
 
 #[cfg(test)]
+mod a2b_inversion;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

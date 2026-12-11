@@ -18,9 +18,11 @@ use stet_graphics::icc::IccCache;
 use stet_pdf_reader::PdfDocument;
 
 /// A CMYK profile with B2A tables, which converting RGB to ink needs, as
-/// the system's. stet's own profile has only A2B0, and with it a page with
-/// RGB on it stays on the RGB path.
+/// the system's.
 const PROFILE: &[u8] = include_bytes!("../../stet-graphics/tests/data/cmyk_intent/shadow.icc");
+
+/// stet's own CMYK profile, whose B2A table stet computes from its A2B0.
+const OWN_PROFILE: &[u8] = include_bytes!("../src/default_cmyk.icc");
 
 /// A PDF from object bodies numbered from 1; object 1 is the catalog.
 fn pdf_from(objects: &[Vec<u8>]) -> Vec<u8> {
@@ -63,10 +65,17 @@ const COLUMN: usize = 20;
 const TRANSPARENT_CORNER: &str = "q /Half gs 0 0 0 1 k 0 0 1 1 re f Q";
 
 /// The pixel at the middle of each of `columns` columns of `content`, on
-/// a page with a DeviceCMYK page group if `cmyk_group`. `/Half` is an
+/// a page with a DeviceCMYK page group if `cmyk_group`, with `profile` as
+/// the CMYK profile. `/Half` is an
 /// ExtGState of opacity ½, `/Mul` one of Multiply, and `/Im` an RGB image
 /// of one pixel, `rgb`.
-fn columns(content: &str, columns: usize, cmyk_group: bool, rgb: [u8; 3]) -> Vec<[u8; 3]> {
+fn columns(
+    profile: &[u8],
+    content: &str,
+    columns: usize,
+    cmyk_group: bool,
+    rgb: [u8; 3],
+) -> Vec<[u8; 3]> {
     let width = columns * COLUMN;
     let group = if cmyk_group {
         "/Group << /S /Transparency /CS /DeviceCMYK >>"
@@ -91,7 +100,7 @@ fn columns(content: &str, columns: usize, cmyk_group: bool, rgb: [u8; 3]) -> Vec
         ),
     ]);
     let mut icc = IccCache::new();
-    icc.load_cmyk_profile_bytes(PROFILE);
+    icc.load_cmyk_profile_bytes(profile);
     let doc = PdfDocument::from_bytes_with_icc(&pdf, icc).expect("document opens");
     let (rgba, w, _) = doc.render_page_to_rgba(0, 72.0).expect("page renders");
     (0..columns)
@@ -107,10 +116,17 @@ fn column(c: usize, paint: &str) -> String {
     format!("{paint} {} 0 {COLUMN} {COLUMN} re f", c * COLUMN)
 }
 
-/// `ink` as an opaque DeviceCMYK fill on a page where nothing composites.
-fn shown(ink: [f64; 4]) -> [u8; 3] {
+/// `ink` as an opaque DeviceCMYK fill on a page where nothing composites,
+/// through `profile`.
+fn shown(profile: &[u8], ink: [f64; 4]) -> [u8; 3] {
     let [c, m, y, k] = ink;
-    columns(&column(0, &format!("{c} {m} {y} {k} k")), 1, false, [0; 3])[0]
+    columns(
+        profile,
+        &column(0, &format!("{c} {m} {y} {k} k")),
+        1,
+        false,
+        [0; 3],
+    )[0]
 }
 
 fn assert_close(got: [u8; 3], want: [u8; 3], tolerance: u8, what: &str) {
@@ -147,8 +163,9 @@ fn an_opaque_cmyk_colour_shows_as_without_the_group() {
         .enumerate()
         .map(|(c, &ink)| column(c, &k_op(ink)) + "\n")
         .collect();
-    let plain = columns(&content, inks.len(), false, [0; 3]);
+    let plain = columns(PROFILE, &content, inks.len(), false, [0; 3]);
     let composited = columns(
+        PROFILE,
         &format!("{content}{TRANSPARENT_CORNER}"),
         inks.len(),
         true,
@@ -170,12 +187,17 @@ fn transparency_mixes_ink() {
         column(0, &k_op(SOURCE_INK)),
         column(1, &k_op(SOURCE_INK)),
     );
-    let got = columns(&content, 2, true, [0; 3]);
+    let got = columns(PROFILE, &content, 2, true, [0; 3]);
     let quarter: [f64; 4] = std::array::from_fn(|i| 0.22 * SOURCE_INK[i] + 0.78 * PAPER_INK[i]);
     let multiply: [f64; 4] =
         std::array::from_fn(|i| 1.0 - (1.0 - PAPER_INK[i]) * (1.0 - SOURCE_INK[i]));
-    assert_close(got[0], shown(quarter), 2, "22% over the paper ink");
-    assert_close(got[1], shown(multiply), 2, "Multiply over the paper ink");
+    assert_close(got[0], shown(PROFILE, quarter), 2, "22% over the paper ink");
+    assert_close(
+        got[1],
+        shown(PROFILE, multiply),
+        2,
+        "Multiply over the paper ink",
+    );
 }
 
 /// How far apart two colours are, in the channel they differ most in.
@@ -192,6 +214,16 @@ fn distance(a: [u8; 3], b: [u8; 3]) -> u8 {
 /// it was shown with, not that colour converted back a second time.
 #[test]
 fn an_opaque_rgb_colour_shows_as_off_the_path() {
+    opaque_rgb_shows_as_off_the_path(PROFILE);
+}
+
+/// So it does with stet's own profile, through the B2A table stet adds.
+#[test]
+fn with_stets_own_profile_an_opaque_rgb_colour_shows_as_off_the_path() {
+    opaque_rgb_shows_as_off_the_path(OWN_PROFILE);
+}
+
+fn opaque_rgb_shows_as_off_the_path(profile: &[u8]) {
     let rgb = column(0, "0.06 0.37 0.67 rg");
     // The same page group, with and without something transparent. The
     // second column shows which path the page took: 22% of an ink over
@@ -202,14 +234,20 @@ fn an_opaque_rgb_colour_shows_as_off_the_path() {
         column(1, &k_op(SOURCE_INK))
     );
     let off = columns(
+        profile,
         &format!("{rgb}\n{}", column(1, &k_op(PAPER_INK))),
         2,
         true,
         [0; 3],
     );
-    let on = columns(&format!("{rgb}\n{mix}"), 2, true, [0; 3]);
+    let on = columns(profile, &format!("{rgb}\n{mix}"), 2, true, [0; 3]);
     let quarter: [f64; 4] = std::array::from_fn(|i| 0.22 * SOURCE_INK[i] + 0.78 * PAPER_INK[i]);
-    assert_close(on[1], shown(quarter), 2, "the page composites in CMYK");
+    assert_close(
+        on[1],
+        shown(profile, quarter),
+        2,
+        "the page composites in CMYK",
+    );
     assert_close(on[0], off[0], 1, "0.06 0.37 0.67 rg");
 }
 
@@ -217,6 +255,16 @@ fn an_opaque_rgb_colour_shows_as_off_the_path() {
 /// does, so the two match under opacity, where they mix in CMYK.
 #[test]
 fn an_rgb_image_takes_the_ink_of_its_colour() {
+    rgb_image_takes_the_ink_of_its_colour(PROFILE);
+}
+
+/// So they do with stet's own profile.
+#[test]
+fn with_stets_own_profile_an_rgb_image_takes_the_ink_of_its_colour() {
+    rgb_image_takes_the_ink_of_its_colour(OWN_PROFILE);
+}
+
+fn rgb_image_takes_the_ink_of_its_colour(profile: &[u8]) {
     let rgb = [51, 128, 178];
     let fill = format!(
         "{} {} {} rg",
@@ -230,9 +278,9 @@ fn an_rgb_image_takes_the_ink_of_its_colour() {
         column(1, &k_op(PAPER_INK)),
         column(0, &fill),
     );
-    let got = columns(&content, 2, true, rgb);
+    let got = columns(profile, &content, 2, true, rgb);
     // Mixed in RGB, without the page group, the image comes out elsewhere.
-    let in_rgb = columns(&content, 2, false, rgb);
+    let in_rgb = columns(profile, &content, 2, false, rgb);
     assert!(
         distance(got[1], in_rgb[1]) > 10,
         "the page composites in CMYK: {:?} against {:?} in RGB",

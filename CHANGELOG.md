@@ -45,10 +45,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rendering a page: the CLI, the viewer, the library and the WASM
   viewer alike.
 
-  An RGB paint takes its ink from the CMYK profile, which needs one with
-  B2A tables. stet's embedded profile has none, so where no other CMYK
-  profile is installed (Ghostscript's, or a document's output intent), a
-  page with RGB paints on it keeps compositing in RGB.
+  An RGB paint takes its ink from the CMYK profile's B2A table, which
+  converts colour into CMYK. stet's own profile, used where no other CMYK
+  profile is installed, was published without one, so stet adds one,
+  computed from the table the profile shows CMYK with: an RGB colour
+  converts to ink that shows as that colour wherever the profile can
+  print it, to within 0.4 ΔE on average. Black comes in below L\* 70, as
+  in Ghostscript's profile, and RGB black converts to all four inks,
+  which the profile shows as black. With stet's own profile, GWG 22.1's
+  output-intent indicator, a black square until now, also shows as it
+  does in Ghostscript.
 
   An `rg` colour on such a page now keeps the ink it is shown with, as
   ICCBased RGB and Lab colours under an output intent already did, so

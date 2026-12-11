@@ -281,7 +281,8 @@ fn default_icc_cache() -> IccCache {
 
 /// stet's own CMYK profile, for a document that may read no file from the
 /// machine: CGATS001Compat-v2-micro, public domain (see
-/// `LICENSE-CMYK-PROFILE`), built from the CGATS TR 001 (SWOP) data.
+/// `LICENSE-CMYK-PROFILE`), built from the CGATS TR 001 (SWOP) data, with
+/// the B2A table stet adds to convert colour into it.
 const OWN_CMYK_PROFILE: &[u8] = include_bytes!("default_cmyk.icc");
 
 /// [`default_icc_cache`] for a document that may read no file from the

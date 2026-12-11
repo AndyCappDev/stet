@@ -1,10 +1,20 @@
 The CMYK ICC profile this crate embeds (src/default_cmyk.icc) is
 CGATS001Compat-v2-micro.icc from Clinton Ingram's Compact ICC Profiles
-collection, byte-identical to
+collection,
 https://github.com/saucecontrol/Compact-ICC-Profiles/blob/1fabe4a41b/profiles/CGATS001Compat-v2-micro.icc
 (8464 bytes, SHA-256
-73e1ba37d2bad5bab2a964f40a9eed96209666efc067c3322626214bbef234a0).
-Its own copyright tag reads "CC0".
+73e1ba37d2bad5bab2a964f40a9eed96209666efc067c3322626214bbef234a0),
+with one table added. Its own copyright tag reads "CC0".
+
+The published profile has an A2B0 table alone, which converts CMYK for
+display. stet adds a B2A0 table, with B2A1 and B2A2 naming the same data,
+that inverts the A2B0, so that RGB can be converted into the profile's
+CMYK. stet computed it from the A2B0 and nothing else; the program that
+does so is crates/stet-graphics/src/icc/hand_rolled/a2b_inversion.rs in
+stet's source. Every other tag keeps its bytes, and the header its
+fields but the profile's size and its profile ID, which is cleared. The
+file is 139810 bytes. The added table is dedicated to the public domain
+under CC0 1.0 as well, so the file as a whole is.
 
 It is not covered by this crate's Apache-2.0 OR MIT licence. That
 collection's README releases it to the public domain:

@@ -2617,6 +2617,43 @@ mod tests {
         }
     }
 
+    /// stet's own CMYK profile converts RGB into CMYK, through the `B2A`
+    /// table it carries for that, to ink that shows as the colour it came
+    /// from wherever the profile can make it.
+    #[test]
+    fn own_profile_converts_rgb_to_the_ink_showing_it() {
+        let mut cache = IccCache::new();
+        cache.load_cmyk_profile_bytes(include_bytes!("../../stet/resources/default_cmyk.icc"));
+        cache.prepare_reverse_cmyk();
+        for rgb in [
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.5, 0.5, 0.5],
+            [0.8, 0.6, 0.3],
+            [0.3, 0.5, 0.4],
+            [0.9, 0.85, 0.7],
+            [0.6, 0.3, 0.4],
+        ] {
+            let [c, m, y, k] = cache
+                .convert_rgb_to_cmyk_readonly(rgb[0], rgb[1], rgb[2])
+                .expect("the profile converts RGB into CMYK");
+            let (r, g, b) = cache
+                .convert_cmyk_readonly(c, m, y, k)
+                .expect("it shows CMYK");
+            let off = [r, g, b]
+                .iter()
+                .zip(rgb)
+                .map(|(got, want)| ((got - want) * 255.0).abs())
+                .fold(0.0, f64::max);
+            assert!(
+                off <= 2.0,
+                "{rgb:?} → {:?} shows as {:?}",
+                [c, m, y, k],
+                [r, g, b]
+            );
+        }
+    }
+
     /// White CMYK (0,0,0,0) routed through the baked CLUT4 must land at
     /// pure white sRGB. Catches scaling errors in the PCS-Lab decode (the
     /// most likely place to introduce a uniform brightness shift).
