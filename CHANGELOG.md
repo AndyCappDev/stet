@@ -28,6 +28,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A Type 3 glyph is drawn again at its size, and in its clip.**
+  A glyph built with `setcachedevice` is kept and drawn again from its
+  marks, which are in device space, and stet drew them again under any
+  transformation: a glyph shown at one size and then again after
+  `2 2 scale` came out at the first size. It is now built again under a
+  transformation it was not built under. A glyph that clips to a region
+  of its own, as every Type 3 font `pdftops` writes does, is drawn each
+  time it is shown: the clip stayed where the glyph was first drawn, and
+  the copies drawn after it were clipped away. Drawn again, a glyph is
+  now clipped by the clip in force then, not the one it was first drawn
+  inside. And a Type 3 glyph whose procedure shows another Type 3 font
+  advanced by nothing: the other font's glyph cleared the width the
+  procedure had set.
 - **Text in Type 0 fonts with FMapType 2 to 8 draws through every kind
   of descendant font.** These composite fonts pick a descendant for each
   character by a byte mapping (PLRM 5.10.1), and stet drew only Type 1

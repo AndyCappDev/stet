@@ -33,6 +33,19 @@ pub struct CachedType3Glyph {
     /// The glyph's `setcachedevice` bounding box `[llx, lly, urx, ury]`, in
     /// glyph space.
     pub bbox: Option<[f64; 4]>,
+    /// The linear part `[a b c d]` of the CTM the glyph was built under.
+    /// Its marks are in device space, so they are replayed only under the
+    /// same one: shown after a `scale` or a `rotate`, the glyph is built
+    /// again. [`CachedType3Glyph::new`] gives the identity.
+    pub device_matrix: [f64; 4],
+    /// The indices in `elements` of each [`DisplayElement::InitClip`] that
+    /// began putting back the clip the glyph was drawn inside, when a
+    /// `grestore` in its procedure undid a clip of the glyph's own. The
+    /// regions that followed it are left out: replaying the glyph puts
+    /// back the clip in force then, which need not be the same. Every
+    /// other clip in `elements` is the glyph's and moves with it.
+    /// [`CachedType3Glyph::new`] gives none.
+    pub clip_restores: Vec<usize>,
 }
 
 impl CachedType3Glyph {
@@ -54,6 +67,8 @@ impl CachedType3Glyph {
             origin_dev_y,
             width,
             bbox,
+            device_matrix: [1.0, 0.0, 0.0, 1.0],
+            clip_restores: Vec::new(),
         }
     }
 }

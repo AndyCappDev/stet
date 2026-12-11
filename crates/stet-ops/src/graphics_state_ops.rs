@@ -169,6 +169,36 @@ pub fn restore_device_clip(ctx: &mut Context, old_version: u32) {
 /// drawn under a clip of its own that the graphics state never held, such
 /// as a shading's `BBox`.
 pub fn replay_device_clip(ctx: &mut Context) {
+    let elements = device_clip_elements(ctx);
+    let display_list = ctx.current_display_list_mut();
+    for element in elements {
+        display_list.push(element);
+    }
+}
+
+/// The display-list elements that set the device's clip to the graphics
+/// state's: [`DisplayElement::InitClip`], then a
+/// [`DisplayElement::Clip`] for each of [`device_clip_regions`].
+pub(crate) fn device_clip_elements(ctx: &Context) -> Vec<DisplayElement> {
+    std::iter::once(DisplayElement::InitClip)
+        .chain(
+            device_clip_regions(ctx)
+                .into_iter()
+                .map(|(path, fill_rule)| DisplayElement::Clip {
+                    path,
+                    params: stet_graphics::device::ClipParams {
+                        fill_rule,
+                        ctm: stet_fonts::geometry::Matrix::identity(),
+                        stroke_params: None,
+                    },
+                }),
+        )
+        .collect()
+}
+
+/// The regions, in device space, whose intersection is the graphics
+/// state's clip, each with the rule it was set by.
+pub(crate) fn device_clip_regions(ctx: &Context) -> Vec<(stet_fonts::geometry::PsPath, FillRule)> {
     let mut regions: Vec<(stet_fonts::geometry::PsPath, FillRule)> = ctx
         .gstate
         .clip_chain
@@ -183,18 +213,7 @@ pub fn replay_device_clip(ctx: &mut Context) {
     {
         regions.push((clip, FillRule::NonZeroWinding));
     }
-    let display_list = ctx.current_display_list_mut();
-    display_list.push(DisplayElement::InitClip);
-    for (path, fill_rule) in regions {
-        display_list.push(DisplayElement::Clip {
-            path,
-            params: stet_graphics::device::ClipParams {
-                fill_rule,
-                ctm: stet_fonts::geometry::Matrix::identity(),
-                stroke_params: None,
-            },
-        });
-    }
+    regions
 }
 
 /// `gstate`: — → gstate (create new gstate object from current graphics state)

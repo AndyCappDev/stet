@@ -3903,16 +3903,26 @@ enum Type3CacheKey {
 }
 
 /// Look up a Type 3 glyph in the per-font cache.
+///
+/// Only a glyph built under the linear part of `ctm` is found: its marks are
+/// in device space.
 fn type3_cache_get(
     ctx: &Context,
     font_entity: EntityId,
     key: Type3CacheKey,
+    ctm: &Matrix,
 ) -> Option<CachedType3Glyph> {
     let gc = ctx.glyph_caches.get(&font_entity)?;
-    match key {
-        Type3CacheKey::Code(code) => gc.by_charcode.get(&code).cloned(),
-        Type3CacheKey::Name(name) => gc.by_type3_name.get(&name).cloned(),
-    }
+    let cg = match key {
+        Type3CacheKey::Code(code) => gc.by_charcode.get(&code),
+        Type3CacheKey::Name(name) => gc.by_type3_name.get(&name),
+    }?;
+    (cg.device_matrix == linear_part(ctm)).then(|| cg.clone())
+}
+
+/// The linear part `[a b c d]` of `m`.
+fn linear_part(m: &Matrix) -> [f64; 4] {
+    [m.a, m.b, m.c, m.d]
 }
 
 /// Store a Type 3 glyph in the per-font cache.
@@ -3951,11 +3961,15 @@ fn replay_cached_type3(
     let dx = dev_x - cg.origin_dev_x;
     let dy = dev_y - cg.origin_dev_y;
     let paint = crate::paint_ops::capture_paint_color(ctx);
-    let recolored: Vec<_> = cg
-        .elements
-        .iter()
-        .map(|elem| recolor_and_translate_element(elem, dx, dy, &paint))
-        .collect();
+    let mut recolored = Vec::with_capacity(cg.elements.len());
+    for (i, elem) in cg.elements.iter().enumerate() {
+        if cg.clip_restores.binary_search(&i).is_ok() {
+            // Back to the clip the glyph is drawn inside now.
+            recolored.extend(crate::graphics_state_ops::device_clip_elements(ctx));
+        } else {
+            recolored.push(recolor_and_translate_element(elem, dx, dy, &paint));
+        }
+    }
     if charpath {
         append_charpath_outline(ctx, &recolored);
     } else {
@@ -3968,6 +3982,70 @@ fn replay_cached_type3(
         width: cg.width,
         bbox: cg.bbox,
     }
+}
+
+/// Take out of a glyph's `elements` the clip regions that put back `outer`,
+/// the clip the glyph was drawn inside, and return the indices of the
+/// [`DisplayElement::InitClip`]s they followed, for
+/// [`CachedType3Glyph::clip_restores`].
+///
+/// A `grestore` that undoes a clip records `InitClip` and then every
+/// region of the clip it restores, which, inside a glyph's procedure, are
+/// the regions of `outer` and then any the glyph set before its `gsave`.
+/// Those of `outer` are dropped; the rest are the glyph's.
+fn lift_clip_restores(
+    elements: &mut Vec<DisplayElement>,
+    outer: &[(PsPath, stet_graphics::color::FillRule)],
+) -> Vec<usize> {
+    let restores_outer = |rest: &[DisplayElement]| {
+        rest.len() >= outer.len()
+            && rest.iter().zip(outer).all(|(e, (path, rule))| {
+                matches!(e, DisplayElement::Clip { path: p, params }
+                    if params.fill_rule == *rule && same_path(p, path))
+            })
+    };
+    let mut restores = Vec::new();
+    let mut i = 0;
+    while i < elements.len() {
+        if matches!(elements[i], DisplayElement::InitClip) && restores_outer(&elements[i + 1..]) {
+            elements.drain(i + 1..i + 1 + outer.len());
+            restores.push(i);
+        }
+        i += 1;
+    }
+    restores
+}
+
+/// Whether two device-space paths have the same segments.
+fn same_path(a: &PsPath, b: &PsPath) -> bool {
+    a.segments.len() == b.segments.len()
+        && a.segments
+            .iter()
+            .zip(&b.segments)
+            .all(|(s, t)| match (s, t) {
+                (PathSegment::MoveTo(x, y), PathSegment::MoveTo(u, v))
+                | (PathSegment::LineTo(x, y), PathSegment::LineTo(u, v)) => x == u && y == v,
+                (
+                    PathSegment::CurveTo {
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        x3,
+                        y3,
+                    },
+                    PathSegment::CurveTo {
+                        x1: u1,
+                        y1: v1,
+                        x2: u2,
+                        y2: v2,
+                        x3: u3,
+                        y3: v3,
+                    },
+                ) => [x1, y1, x2, y2, x3, y3] == [u1, v1, u2, v2, u3, v3],
+                (PathSegment::ClosePath, PathSegment::ClosePath) => true,
+                _ => false,
+            })
 }
 
 /// What a Type 3 glyph procedure declared about its glyph, in glyph space.
@@ -4034,10 +4112,15 @@ fn build_type3_glyph(
     ctm: &Matrix,
     charpath: bool,
 ) -> Result<Type3Metrics, PsError> {
-    ctx.char_width = None;
-    ctx.char_width_mode1 = None;
-    ctx.char_bbox = None;
-    ctx.char_cache_mode = None;
+    // What a glyph being built around this one has declared so far, put
+    // back afterwards: its procedure may show a font whose glyphs are built
+    // by procedure too.
+    let outer = (
+        ctx.char_width.take(),
+        ctx.char_width_mode1.take(),
+        ctx.char_bbox.take(),
+        ctx.char_cache_mode.take(),
+    );
 
     // Record display list position before the build procedure (on the active
     // emit target, which may be a transparency group's list).
@@ -4076,12 +4159,19 @@ fn build_type3_glyph(
     // it succeeded.
     let restored =
         crate::graphics_state_ops::end_procedure_gsave(ctx, outer_depth, build_result.is_ok());
-    build_result?;
-    restored?;
 
     // Get char width set by setcachedevice/setcharwidth during the procedure
     let char_width = ctx.char_width.take().unwrap_or((0.0, 0.0));
     let bbox = ctx.char_bbox.take();
+    let cache_mode = ctx.char_cache_mode.take();
+    (
+        ctx.char_width,
+        ctx.char_width_mode1,
+        ctx.char_bbox,
+        ctx.char_cache_mode,
+    ) = outer;
+    build_result?;
+    restored?;
 
     // In charpath mode the glyph's marks must not reach the page:
     // take them back off the display list and keep them for the path.
@@ -4098,17 +4188,19 @@ fn build_type3_glyph(
     // Cache if setcachedevice was called (not setcharwidth). A glyph built
     // for `charpath` painted into the path, not the page, so it has no
     // marks to cache.
-    if !charpath && ctx.char_cache_mode == Some(Type3CacheMode::Cache) {
+    if !charpath && cache_mode == Some(Type3CacheMode::Cache) {
         let elements: Vec<DisplayElement> = match &drained {
             Some(elements) => elements.clone(),
             None => ctx.current_display_list().elements_from(dl_start).to_vec(),
         };
-        type3_cache_put(
-            ctx,
-            font_entity,
-            key,
-            CachedType3Glyph::new(elements, origin_dev_x, origin_dev_y, char_width, bbox),
-        );
+        let mut cached =
+            CachedType3Glyph::new(elements, origin_dev_x, origin_dev_y, char_width, bbox);
+        cached.device_matrix = linear_part(ctm);
+        // The procedure's graphics state is undone, so the clip now is the
+        // one the glyph was drawn inside.
+        let outer = crate::graphics_state_ops::device_clip_regions(ctx);
+        cached.clip_restores = lift_clip_restores(&mut cached.elements, &outer);
+        type3_cache_put(ctx, font_entity, key, cached);
     }
 
     if let Some(elements) = drained {
@@ -4184,7 +4276,7 @@ fn render_show_type3(
         let cached = if charpath {
             None
         } else {
-            type3_cache_get(ctx, font_entity, key)
+            type3_cache_get(ctx, font_entity, key, &ctm)
         };
         let metrics = match cached {
             Some(cg) => replay_cached_type3(ctx, &cg, cur_x, cur_y, &ctm, charpath),
@@ -4284,7 +4376,7 @@ fn glyphshow_type3(
     let (cur_x, cur_y) = ictm.transform_point(dev_cpx, dev_cpy);
     let ctm = ctx.gstate.ctm;
 
-    let metrics = match type3_cache_get(ctx, font_entity, key) {
+    let metrics = match type3_cache_get(ctx, font_entity, key, &ctm) {
         Some(cg) => replay_cached_type3(ctx, &cg, cur_x, cur_y, &ctm, false),
         None => build_type3_glyph(
             ctx,
@@ -6352,6 +6444,32 @@ fn recolor_and_translate_element(
                 glyph.origin.1 += dy;
             }
             DisplayElement::TextRun { params }
+        }
+        // A clip of the glyph's own moves with it. Those that put back the
+        // clip it was drawn inside are taken out by `lift_clip_restores`.
+        // `params.ctm` takes the path to device space; for a `clip` it is
+        // the identity, and the path itself moves, which keeps it so.
+        DisplayElement::Clip { path, params } => {
+            let mut params = params.clone();
+            let m = &params.ctm;
+            let identity = [m.a, m.b, m.c, m.d, m.tx, m.ty] == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+            if identity && params.stroke_params.is_none() {
+                DisplayElement::Clip {
+                    path: translate_path(path, dx, dy),
+                    params,
+                }
+            } else {
+                params.ctm.tx += dx;
+                params.ctm.ty += dy;
+                if let Some(stroke) = &mut params.stroke_params {
+                    stroke.ctm.tx += dx;
+                    stroke.ctm.ty += dy;
+                }
+                DisplayElement::Clip {
+                    path: path.clone(),
+                    params,
+                }
+            }
         }
         // Other elements shouldn't appear in Type 3 BuildChar output
         other => other.clone(),
