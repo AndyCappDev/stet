@@ -203,10 +203,13 @@ pub(crate) struct Glyph {
 /// ([`TextRunParams::step_to`]), starts a new run — or reopens the run the
 /// last show operator added, when it carries on from that one: runs span
 /// show operators.
-pub(crate) fn record_glyph(ctx: &mut Context, glyph: Glyph) {
+pub(crate) fn record_glyph(ctx: &mut Context, mut glyph: Glyph) {
     let Some(mut capture) = ctx.text_capture.take() else {
         return;
     };
+    if let Some(code) = ctx.composite_codes.pop_front() {
+        glyph.code = code;
+    }
     let ctm = ctx.gstate.ctm;
     let to_device = ctm.concat(&glyph.glyph_space);
     let linear = [to_device.a, to_device.b, to_device.c, to_device.d];

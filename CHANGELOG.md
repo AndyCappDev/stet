@@ -28,6 +28,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Text in Type 0 fonts with FMapType 2 to 8 draws through every kind
+  of descendant font.** These composite fonts pick a descendant for each
+  character by a byte mapping (PLRM 5.10.1), and stet drew only Type 1
+  descendants: a TrueType (Type 42) or Type 3 descendant drew nothing
+  and moved the current point nowhere. `pdftops` writes a PDF's TrueType
+  text as FMapType 2 fonts over Type 42 descendants, so its pages came
+  out without that text — 382 of the PostScript files we test with take
+  this path. `stringwidth` gave every such character the same width,
+  `charpath` added no outline, and `cshow` raised `typecheck`, whatever
+  the descendant. These fonts now go through the path FMapType 9 fonts
+  take, so every show operator, `stringwidth`, `charpath` and `cshow`
+  works with a Type 1, Type 3, Type 42 or CIDFont descendant. The font
+  number now goes through the font's `Encoding` to its descendant, as
+  the PLRM describes, and `widthshow` keys on it. FMapType 6
+  (`SubsVector`), which stet did not decode at all, is supported. A
+  string that ends inside a code, or with an escape byte, and a font
+  number past the end of `Encoding`, are a `rangecheck`, as in
+  Ghostscript. Text extraction records each glyph with the code the
+  string spells, as the `code` field documents, for FMapType 9 fonts
+  over base fonts too, which recorded the descendant's byte.
 - **A Type 3 glyph drawn by `charpath` can be shown and outlined
   again.** During `charpath` the glyph's procedure paints into the
   path, so the glyph it builds has no marks, and stet cached it anyway:

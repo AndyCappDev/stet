@@ -417,6 +417,12 @@ pub struct Context {
     /// extraction records the code a glyph was shown with — and for a
     /// `Uni…` CMap the code is the text.
     pub cshow_pending_code: Option<u32>,
+    /// The character codes of a Type 0 font's string, for the glyphs its
+    /// base-font descendant is about to show for them: text extraction
+    /// records the code a glyph was shown with, which for a composite font
+    /// is the string's, not the byte the descendant draws. Taken from the
+    /// front, one per glyph recorded.
+    pub composite_codes: std::collections::VecDeque<u32>,
 
     /// Set while a Type 3 glyph procedure runs under `charpath`.
     ///
@@ -1515,6 +1521,7 @@ impl Context {
             font_snapshots: crate::font_snapshot::FontSnapshots::default(),
             char_cache_mode: None,
             cshow_pending_cid: None,
+            composite_codes: std::collections::VecDeque::new(),
             cshow_pending_code: None,
             charpath_capture: None,
             pattern_store: Vec::new(),
