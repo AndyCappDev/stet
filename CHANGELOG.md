@@ -28,6 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A Type 3 glyph drawn by `charpath` can be shown and outlined
+  again.** During `charpath` the glyph's procedure paints into the
+  path, so the glyph it builds has no marks, and stet cached it anyway:
+  every later `show` of that character drew nothing and every later
+  `charpath` added no outline. `charpath` now runs the procedure every
+  time, as Ghostscript does, and caches nothing.
 - **Transparency on a PDF page whose group is DeviceCMYK composites in
   CMYK**, as Acrobat and Ghostscript do. Such a page names CMYK as the
   space it blends in, and stet blended it in RGB, so a colour at partial

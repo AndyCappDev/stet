@@ -4093,8 +4093,10 @@ fn build_type3_glyph(
         None
     };
 
-    // Cache if setcachedevice was called (not setcharwidth)
-    if ctx.char_cache_mode == Some(Type3CacheMode::Cache) {
+    // Cache if setcachedevice was called (not setcharwidth). A glyph built
+    // for `charpath` painted into the path, not the page, so it has no
+    // marks to cache.
+    if !charpath && ctx.char_cache_mode == Some(Type3CacheMode::Cache) {
         let elements: Vec<DisplayElement> = match &drained {
             Some(elements) => elements.clone(),
             None => ctx.current_display_list().elements_from(dl_start).to_vec(),
@@ -4172,10 +4174,17 @@ fn render_show_type3(
 
     let ctm = ctx.gstate.ctm;
 
-    // Render each character synchronously
+    // Render each character synchronously. `charpath` runs the glyph's
+    // procedure every time, for its path: the cache holds marks, which a
+    // path painted with a stroke or an image doesn't come back from.
     for &byte in bytes {
         let key = Type3CacheKey::Code(byte);
-        let metrics = match type3_cache_get(ctx, font_entity, key) {
+        let cached = if charpath {
+            None
+        } else {
+            type3_cache_get(ctx, font_entity, key)
+        };
+        let metrics = match cached {
             Some(cg) => replay_cached_type3(ctx, &cg, cur_x, cur_y, &ctm, charpath),
             None => {
                 let operand = type3_build_operand(ctx, font_entity, build_kind, byte);
