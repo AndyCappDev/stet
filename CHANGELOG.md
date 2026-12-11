@@ -28,6 +28,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Transparency on a PDF page whose group is DeviceCMYK composites in
+  CMYK**, as Acrobat and Ghostscript do. Such a page names CMYK as the
+  space it blends in, and stet blended it in RGB, so a colour at partial
+  opacity, a blend mode, a group or a soft mask came out in colours CMYK
+  compositing does not make: a blue at 22% opacity over white was
+  (203, 220, 236) where Ghostscript gives (198, 205, 231), as stet now
+  does, and areas over photos differed by up to 30 levels. The page is
+  now drawn in passes that each hold some plates' ink — C, M and Y, then
+  K, then three spot colours at a time on a page that overprints — and
+  merged into ink shown through the CMYK profile as a DeviceCMYK image
+  is. Every blend mode, group, knockout group and soft mask composites in
+  CMYK, and overprint, overprint mode 1 and spot colours are simulated as
+  Ghostscript's `-dOverprint=/simulate` does. A page with nothing
+  transparent on it is drawn as before. This applies to every way of
+  rendering a page: the CLI, the viewer, the library and the WASM
+  viewer alike.
+
+  An RGB paint takes its ink from the CMYK profile, which needs one with
+  B2A tables. stet's embedded profile has none, so where no other CMYK
+  profile is installed (Ghostscript's, or a document's output intent), a
+  page with RGB paints on it keeps compositing in RGB.
+
+  An `rg` colour on such a page now keeps the ink it is shown with, as
+  ICCBased RGB and Lab colours under an output intent already did, so
+  it is converted into CMYK once rather than twice. Converting a PDF to
+  PDF writes that colour as the CMYK it composites as; it wrote the
+  colour as shown, already converted once, in RGB.
+
 - **A PDF image mask drawn more than once takes the colour of each
   drawing.** The reader keeps an image it has decoded for reuse, and for
   a stencil mask it kept the fill of the first drawing too: a mask drawn

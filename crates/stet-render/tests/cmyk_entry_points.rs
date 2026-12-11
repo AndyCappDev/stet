@@ -15,7 +15,7 @@
 //! paper (the screen of complements gives no ink in either plate) and
 //! composited in RGB is a light cyan.
 
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 
 use stet_fonts::geometry::{Matrix, PathSegment, PsPath};
 use stet_graphics::color::DeviceColor;
@@ -32,16 +32,6 @@ const H: u32 = 200;
 const DPI: f64 = 72.0;
 /// PDF blend mode Screen.
 const SCREEN: u8 = 2;
-
-/// Turn the CMYK path on. It is behind `STET_CMYK_BLEND` while it is being
-/// built; this goes when that does. Every test calls it before rendering,
-/// so nothing reads the environment while it is set.
-fn cmyk_path() {
-    static ON: Once = Once::new();
-    // SAFETY: the `Once` makes every test wait here until the variable is
-    // set, and no test reads the environment before it calls this.
-    ON.call_once(|| unsafe { std::env::set_var("STET_CMYK_BLEND", "1") });
-}
 
 fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> PsPath {
     let mut path = PsPath::new();
@@ -128,7 +118,6 @@ fn assert_same(got: &[u8], want: &[u8], what: &str) {
 
 #[test]
 fn the_viewport_renderer_composites_in_cmyk() {
-    cmyk_path();
     let list = page();
     let icc = IccCache::new();
     let want = banded(&list, &icc);
@@ -179,7 +168,6 @@ fn the_viewport_renderer_composites_in_cmyk() {
 
 #[test]
 fn the_viewport_renderer_composites_bands_in_cmyk() {
-    cmyk_path();
     let list = page();
     let icc = IccCache::new();
     let want = banded(&list, &icc);
@@ -215,7 +203,6 @@ fn the_viewport_renderer_composites_bands_in_cmyk() {
 
 #[test]
 fn the_unprepared_region_renderer_composites_in_cmyk() {
-    cmyk_path();
     let list = page();
     let icc = IccCache::new();
     let want = banded(&list, &icc);
@@ -266,7 +253,6 @@ fn the_postscript_device_composites_in_cmyk() {
         }
     }
 
-    cmyk_path();
     let want = banded(&page(), &IccCache::new());
     for viewport in [false, true] {
         let pixels: Pages = Arc::default();

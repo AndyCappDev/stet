@@ -3315,8 +3315,7 @@ impl<'a> ContentInterpreter<'a> {
     fn op_big_rg(&mut self) -> Result<(), PdfError> {
         // RG r g b: set stroke color to RGB
         let n = self.get_number_array::<3>()?;
-        let (r, g, b) = self.cmyk_group_rgb(n[0], n[1], n[2]);
-        self.gstate.stroke_color = DeviceColor::from_rgb(r, g, b);
+        self.gstate.stroke_color = self.cmyk_group_rgb(n[0], n[1], n[2]);
         self.gstate.stroke_color_space = ColorSpaceRef::DeviceRGB;
         self.gstate.stroke_color_source = None;
         self.gstate.stroke_painted_channels = 0;
@@ -3332,8 +3331,7 @@ impl<'a> ContentInterpreter<'a> {
     fn op_small_rg(&mut self) -> Result<(), PdfError> {
         // rg r g b: set fill color to RGB
         let n = self.get_number_array::<3>()?;
-        let (r, g, b) = self.cmyk_group_rgb(n[0], n[1], n[2]);
-        self.gstate.fill_color = DeviceColor::from_rgb(r, g, b);
+        self.gstate.fill_color = self.cmyk_group_rgb(n[0], n[1], n[2]);
         self.gstate.fill_color_space = ColorSpaceRef::DeviceRGB;
         self.gstate.fill_color_source = None;
         self.gstate.fill_painted_channels = 0;
@@ -3346,15 +3344,31 @@ impl<'a> ContentInterpreter<'a> {
         Ok(())
     }
 
-    /// When the page group is DeviceCMYK, round-trip RGB through the CMYK
-    /// profile to simulate compositing in CMYK space.
-    fn cmyk_group_rgb(&mut self, r: f64, g: f64, b: f64) -> (f64, f64, f64) {
-        if self.page_group_is_cmyk
-            && let Some(result) = self.icc_cache.round_trip_rgb_via_cmyk(r, g, b)
-        {
-            return result;
+    /// An RGB colour as a page whose group is DeviceCMYK shows it: through
+    /// the CMYK profile and back, into the gamut the page composites in.
+    ///
+    /// The ink it converts to is kept as `native_cmyk`, as an ICCBased RGB
+    /// or Lab colour's output-intent ink is, so a renderer compositing the
+    /// page in CMYK takes that ink rather than converting the shown colour
+    /// back, which converts it twice and drifts (`0.06 0.37 0.67 rg` came
+    /// out 27,96,171, where it shows as 22,95,170 and Ghostscript gives
+    /// 21,95,171).
+    fn cmyk_group_rgb(&mut self, r: f64, g: f64, b: f64) -> DeviceColor {
+        if self.page_group_is_cmyk {
+            self.icc_cache.prepare_reverse_cmyk();
+            if let Some([c, m, y, k]) = self.icc_cache.convert_rgb_to_cmyk_readonly(r, g, b)
+                && let Some((r, g, b)) = self.icc_cache.convert_cmyk_readonly(c, m, y, k)
+            {
+                return DeviceColor {
+                    r,
+                    g,
+                    b,
+                    native_cmyk: Some((c, m, y, k)),
+                    process_cmyk: None,
+                };
+            }
         }
-        (r, g, b)
+        DeviceColor::from_rgb(r, g, b)
     }
 
     /// When the page group is DeviceCMYK, route a DeviceGray-derived image

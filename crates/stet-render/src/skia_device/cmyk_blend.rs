@@ -67,9 +67,7 @@ const CMYK_CMY: u8 = CMYK_C | CMYK_M | CMYK_Y;
 /// is DeviceCMYK and something on it is transparent. A page with nothing
 /// transparent composites nothing, and Ghostscript ignores its page group.
 fn takes_cmyk_path(list: &DisplayList) -> bool {
-    std::env::var_os("STET_CMYK_BLEND").is_some()
-        && list.page_group_color_space() == GroupColorSpace::DeviceCMYK
-        && has_transparency(list)
+    list.page_group_color_space() == GroupColorSpace::DeviceCMYK && has_transparency(list)
 }
 
 /// A page that composites in CMYK, split into its passes, with the colour
@@ -323,6 +321,13 @@ struct Overprint {
     painted_channels: u8,
     is_device_cmyk: bool,
     overprint_mode: i32,
+    /// Whether a DeviceCMYK paint of all zeros, overprinting under
+    /// overprint mode 1, knocks out what is under it rather than leaving
+    /// it. It does for a fill or a stroke whose `/OPM` was not set in the
+    /// same ExtGState as its `/op` or `/OP`
+    /// ([`FillParams::opm_paired`]), as on the RGB path: 2495.pdf page 5
+    /// draws an icon's white lines that way.
+    zero_knocks_out: bool,
 }
 
 impl Overprint {
@@ -950,6 +955,7 @@ impl Splitter<'_> {
                         painted_channels: params.painted_channels,
                         is_device_cmyk: params.is_device_cmyk,
                         overprint_mode: params.overprint_mode,
+                        zero_knocks_out: !params.opm_paired,
                     },
                 )?;
                 self.each_pass(|p| {
@@ -982,6 +988,7 @@ impl Splitter<'_> {
                         painted_channels: params.painted_channels,
                         is_device_cmyk: params.is_device_cmyk,
                         overprint_mode: params.overprint_mode,
+                        zero_knocks_out: !params.opm_paired,
                     },
                 )?;
                 self.each_pass(|p| {
@@ -1337,6 +1344,9 @@ impl Splitter<'_> {
                     painted_channels: params.painted_channels,
                     is_device_cmyk: params.is_device_cmyk,
                     overprint_mode: params.overprint_mode,
+                    // An image mask's zeros leave what is under them, as
+                    // on the RGB path.
+                    zero_knocks_out: false,
                 },
             )?;
             return self.each_pass(|p| {
@@ -1630,11 +1640,16 @@ fn process_overprint(op: Overprint, color: &DeviceColor) -> Option<u8> {
         if op.overprint_mode == 1 {
             // A zero component leaves its plate alone (§11.7.4.5).
             let (c, m, y, k) = color.native_cmyk.unwrap_or((0.0, 0.0, 0.0, 0.0));
-            named
+            let nonzero = named
                 & [(c, CMYK_C), (m, CMYK_M), (y, CMYK_Y), (k, CMYK_K)]
                     .iter()
                     .filter(|(v, _)| *v > 0.0)
-                    .fold(0, |s, (_, bit)| s | bit)
+                    .fold(0, |s, (_, bit)| s | bit);
+            if nonzero == 0 && op.zero_knocks_out {
+                named
+            } else {
+                nonzero
+            }
         } else {
             named
         }
@@ -2453,6 +2468,468 @@ mod tests {
             ]),
             [102, 153, 128, 0],
             "yellow shading over spot A",
+        );
+    }
+
+    // ISO 32000-1 §11.3 computed in CMYK. Normal compositing and the
+    // separable blend functions act on each plate alone, so the expected
+    // inks below are worked per plate in ink, where a blend function
+    // `B(cb, cs)` applies to the complements (§11.3.5).
+
+    /// A 0–1 ink as the 8-bit plates hold it.
+    fn ink8(ink: [f64; 4]) -> [u8; 4] {
+        ink.map(|v| (v * 255.0).round() as u8)
+    }
+
+    /// `got` within `tolerance` levels of every plate of `want`.
+    fn assert_ink_near(got: [u8; 4], want: [f64; 4], tolerance: u8, what: &str) {
+        let want = ink8(want);
+        assert!(
+            got.iter()
+                .zip(want)
+                .all(|(g, w)| g.abs_diff(w) <= tolerance),
+            "{what}: got {got:?}, the formula gives {want:?}"
+        );
+    }
+
+    /// `backdrop` with `source` over it at opacity `alpha`, in ink.
+    fn over(backdrop: [f64; 4], source: [f64; 4], alpha: f64) -> [f64; 4] {
+        std::array::from_fn(|i| alpha * source[i] + (1.0 - alpha) * backdrop[i])
+    }
+
+    fn fill(ink: [f64; 4]) -> DisplayElement {
+        let [c, m, y, k] = ink;
+        cmyk(c, m, y, k, false, 0)
+    }
+
+    fn fill_with(ink: [f64; 4], blend_mode: u8, alpha: f64) -> DisplayElement {
+        let [c, m, y, k] = ink;
+        cmyk_blended(c, m, y, k, blend_mode, alpha)
+    }
+
+    fn group(
+        elements: Vec<DisplayElement>,
+        isolated: bool,
+        knockout: bool,
+        alpha: f64,
+    ) -> DisplayElement {
+        let s = SIZE as f64;
+        DisplayElement::Group {
+            elements: list(elements),
+            params: GroupParams {
+                bbox: [0.0, 0.0, s, s],
+                isolated,
+                knockout,
+                blend_mode: 0,
+                alpha,
+                color_space: GroupColorSpace::Inherited,
+            },
+        }
+    }
+
+    /// The inks of the compositing tests, a different mix in each plate.
+    const PAGE: [f64; 4] = [0.0, 0.6, 0.2, 0.1];
+    const INK_A: [f64; 4] = [0.5, 0.0, 0.4, 0.0];
+    const INK_B: [f64; 4] = [0.2, 0.3, 0.0, 0.5];
+
+    /// PDF blend modes by number.
+    const MULTIPLY: u8 = 1;
+    const SCREEN: u8 = 2;
+    const DARKEN: u8 = 4;
+    const HUE: u8 = 12;
+    const SATURATION: u8 = 13;
+    const COLOR: u8 = 14;
+    const LUMINOSITY: u8 = 15;
+
+    /// A page takes the path when its group is DeviceCMYK and something
+    /// on it is transparent, and only then.
+    #[test]
+    fn a_cmyk_page_group_with_transparency_takes_the_path() {
+        let page = |cs, elements| {
+            let mut page = list(elements);
+            page.set_page_group_color_space(cs);
+            takes_cmyk_path(&page)
+        };
+        let cmyk = GroupColorSpace::DeviceCMYK;
+        assert!(page(cmyk, vec![fill_with(INK_A, 0, 0.5)]), "alpha");
+        assert!(
+            page(cmyk, vec![fill_with(INK_A, MULTIPLY, 1.0)]),
+            "a blend mode"
+        );
+        assert!(
+            page(cmyk, vec![group(vec![fill(INK_A)], true, false, 0.5)]),
+            "a group's alpha"
+        );
+        assert!(!page(cmyk, vec![fill(INK_A)]), "nothing transparent");
+        assert!(
+            !page(GroupColorSpace::DeviceRGB, vec![fill_with(INK_A, 0, 0.5)]),
+            "an RGB page group"
+        );
+        assert!(
+            !page(GroupColorSpace::Inherited, vec![fill_with(INK_A, 0, 0.5)]),
+            "no page group"
+        );
+    }
+
+    /// A DeviceCMYK paint's plates are its ink.
+    #[test]
+    fn a_cmyk_fill_is_its_ink() {
+        assert_ink_near(
+            page_ink(vec![fill([0.2, 0.4, 0.6, 0.8])]),
+            [0.2, 0.4, 0.6, 0.8],
+            0,
+            "fill",
+        );
+    }
+
+    /// Opacity mixes inks, over paper and over another ink (the `3934`
+    /// panel).
+    #[test]
+    fn opacity_mixes_the_inks() {
+        assert_ink_near(
+            page_ink(vec![fill_with(INK_B, 0, 0.22)]),
+            over([0.0; 4], INK_B, 0.22),
+            1,
+            "over paper",
+        );
+        assert_ink_near(
+            page_ink(vec![fill(PAGE), fill_with(INK_B, 0, 0.22)]),
+            over(PAGE, INK_B, 0.22),
+            1,
+            "over a fill",
+        );
+    }
+
+    /// The separable modes blend complements: Multiply adds ink as
+    /// `1 − (1 − b)(1 − s)`, Screen keeps only what both have, Darken
+    /// takes the more ink.
+    #[test]
+    fn the_separable_modes_blend_the_complements() {
+        let each =
+            |f: fn(f64, f64) -> f64| -> [f64; 4] { std::array::from_fn(|i| f(PAGE[i], INK_B[i])) };
+        for (mode, name, want) in [
+            (
+                MULTIPLY,
+                "Multiply",
+                each(|b, s| 1.0 - (1.0 - b) * (1.0 - s)),
+            ),
+            (SCREEN, "Screen", each(|b, s| b * s)),
+            (DARKEN, "Darken", each(f64::max)),
+        ] {
+            assert_ink_near(
+                page_ink(vec![fill(PAGE), fill_with(INK_B, mode, 1.0)]),
+                want,
+                1,
+                name,
+            );
+            // At half opacity, half the blend over the backdrop.
+            assert_ink_near(
+                page_ink(vec![fill(PAGE), fill_with(INK_B, mode, 0.5)]),
+                over(PAGE, want, 0.5),
+                2,
+                &format!("{name} at half opacity"),
+            );
+        }
+    }
+
+    /// Under Hue, Saturation and Color the K plate is the backdrop's,
+    /// under Luminosity the source's (§11.3.5.3). Where the backdrop is
+    /// partly transparent the source shows through it, and where there is
+    /// none the source is all there is. Each at the plate's extremes,
+    /// where `clip_color`'s branches sit, and between.
+    #[test]
+    fn k_under_the_non_separable_modes() {
+        let k = |v: f64| [0.0, 0.0, 0.0, v];
+        for (mode, name) in [
+            (HUE, "Hue"),
+            (SATURATION, "Saturation"),
+            (COLOR, "Color"),
+            (LUMINOSITY, "Luminosity"),
+        ] {
+            for (kb, ks) in [(1.0, 0.0), (0.0, 1.0), (0.8, 0.3)] {
+                let blended = if mode == LUMINOSITY { ks } else { kb };
+                let source = fill_with(k(ks), mode, 1.0);
+                // No backdrop: the source.
+                assert_ink_near(
+                    page_ink(vec![source.clone()]),
+                    k(ks),
+                    1,
+                    &format!("{name}, K {ks} over nothing"),
+                );
+                // A backdrop at half opacity: half the source, half the blend.
+                assert_ink_near(
+                    page_ink(vec![fill_with(k(kb), 0, 0.5), source.clone()]),
+                    k(0.5 * ks + 0.5 * blended),
+                    2,
+                    &format!("{name}, K {ks} over half K {kb}"),
+                );
+                assert_ink_near(
+                    page_ink(vec![fill(k(kb)), source]),
+                    k(blended),
+                    1,
+                    &format!("{name}, K {ks} over K {kb}"),
+                );
+            }
+        }
+    }
+
+    /// Under the non-separable modes C, M and Y blend as RGB would, on
+    /// their complements (§11.3.5.3). Luminosity here, with the colours
+    /// chosen so `ClipColor` has to bring the result back into range.
+    #[test]
+    fn luminosity_blends_the_complements_of_cmy_as_rgb() {
+        fn lum(c: [f64; 3]) -> f64 {
+            0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+        }
+        fn clip_color(c: [f64; 3]) -> [f64; 3] {
+            let l = lum(c);
+            let n = c.iter().copied().fold(f64::INFINITY, f64::min);
+            let x = c.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mut c = c;
+            if n < 0.0 {
+                c = c.map(|v| l + (v - l) * l / (l - n));
+            }
+            if x > 1.0 {
+                c = c.map(|v| l + (v - l) * (1.0 - l) / (x - l));
+            }
+            c
+        }
+        let backdrop = [0.2, 0.7, 0.1, 0.1];
+        let source = [0.6, 0.1, 0.3, 0.4];
+        let complement = |v: [f64; 4]| [1.0 - v[0], 1.0 - v[1], 1.0 - v[2]];
+        let (cb, cs) = (complement(backdrop), complement(source));
+        let d = lum(cs) - lum(cb);
+        let blended = clip_color(cb.map(|v| v + d));
+        assert!(
+            blended.iter().any(|&v| v > 0.999),
+            "the test colours reach ClipColor"
+        );
+        let want = [
+            1.0 - blended[0],
+            1.0 - blended[1],
+            1.0 - blended[2],
+            source[3],
+        ];
+        assert_ink_near(
+            page_ink(vec![fill(backdrop), fill_with(source, LUMINOSITY, 1.0)]),
+            want,
+            2,
+            "Luminosity",
+        );
+    }
+
+    /// An isolated group composites as a whole: inside it a Multiply
+    /// meets only the group's own ink, and the group then goes over the
+    /// page at the group's opacity. A non-isolated one's Multiply meets
+    /// the page.
+    #[test]
+    fn groups_composite_in_cmyk() {
+        let multiply = |b: [f64; 4], s: [f64; 4]| -> [f64; 4] {
+            std::array::from_fn(|i| 1.0 - (1.0 - b[i]) * (1.0 - s[i]))
+        };
+        assert_ink_near(
+            page_ink(vec![
+                fill(PAGE),
+                group(
+                    vec![fill(INK_A), fill_with(INK_B, MULTIPLY, 1.0)],
+                    true,
+                    false,
+                    0.5,
+                ),
+            ]),
+            over(PAGE, multiply(INK_A, INK_B), 0.5),
+            2,
+            "isolated group at half opacity",
+        );
+        assert_ink_near(
+            page_ink(vec![
+                fill(PAGE),
+                group(vec![fill_with(INK_B, MULTIPLY, 1.0)], true, false, 1.0),
+            ]),
+            INK_B,
+            1,
+            "a Multiply in an isolated group meets nothing",
+        );
+        assert_ink_near(
+            page_ink(vec![
+                fill(PAGE),
+                group(vec![fill_with(INK_B, MULTIPLY, 1.0)], false, false, 1.0),
+            ]),
+            multiply(PAGE, INK_B),
+            1,
+            "a Multiply in a non-isolated group meets the page",
+        );
+    }
+
+    /// In a knockout group each paint replaces the ones before it in the
+    /// group, so the second half-opaque fill goes over the page alone.
+    #[test]
+    fn a_knockout_group_knocks_out_in_cmyk() {
+        let content = || vec![fill_with(INK_A, 0, 0.5), fill_with(INK_B, 0, 0.5)];
+        assert_ink_near(
+            page_ink(vec![fill(PAGE), group(content(), false, true, 1.0)]),
+            over(PAGE, INK_B, 0.5),
+            2,
+            "knockout",
+        );
+        assert_ink_near(
+            page_ink(vec![fill(PAGE), group(content(), false, false, 1.0)]),
+            over(over(PAGE, INK_A, 0.5), INK_B, 0.5),
+            2,
+            "the same group without knockout",
+        );
+    }
+
+    /// A luminosity soft mask keeps its colours: only the masked content
+    /// is split. The mask here is green, which as complements would be
+    /// magenta, of another luminosity; full black through it is as much
+    /// K as the RGB path draws coverage.
+    #[test]
+    fn a_soft_mask_keeps_its_colours() {
+        let s = SIZE as f64;
+        let masked = || {
+            let mut mask = DisplayList::new();
+            mask.push(DisplayElement::Fill {
+                path: square(),
+                params: FillParams {
+                    color: DeviceColor::from_rgb(0.0, 1.0, 0.0),
+                    ..FillParams::default()
+                },
+            });
+            DisplayElement::SoftMasked {
+                mask,
+                content: list(vec![fill([0.0, 0.0, 0.0, 1.0])]),
+                params: stet_graphics::display_list::SoftMaskParams {
+                    subtype: stet_graphics::display_list::SoftMaskSubtype::Luminosity,
+                    bbox: [0.0, 0.0, s, s],
+                    backdrop_color: None,
+                    transfer_invert: false,
+                    has_nested_mask_scope: false,
+                    parent_clip_bbox: None,
+                },
+                mask_cache: Arc::new(std::sync::Mutex::new(None)),
+            }
+        };
+        let icc = IccCache::new();
+        let layers = LayerSet::new();
+        let page = list(vec![masked()]);
+        let prep = BandPrep::new(&page, 72.0, &icc, &layers);
+        let rgb = prep.render_band(SIZE, SIZE, SIZE, 0, 72.0, Some(&icc), false, &layers);
+        let coverage = rgb.data()[((SIZE / 2) * SIZE + SIZE / 2) as usize * 4 + 3];
+        assert!(
+            (100..250).contains(&coverage),
+            "green is neither black nor white as a mask: {coverage}"
+        );
+        let got = page_ink(vec![masked()]);
+        assert_eq!(got[..3], [0, 0, 0], "black text, no CMY");
+        assert!(
+            got[3].abs_diff(coverage) <= 1,
+            "K {} through the mask, the RGB path's coverage {coverage}",
+            got[3]
+        );
+    }
+
+    /// Overprinting black, as InDesign sets black text, replaces K and
+    /// keeps the C, M and Y under it.
+    #[test]
+    fn overprinting_black_keeps_the_ink_under_it() {
+        assert_ink_near(
+            page_ink(vec![fill(PAGE), cmyk(0.0, 0.0, 0.0, 1.0, true, 1)]),
+            [PAGE[0], PAGE[1], PAGE[2], 1.0],
+            0,
+            "black over the page",
+        );
+    }
+
+    /// White overprinting under overprint mode 1 leaves the ink under it
+    /// when its ExtGState set `/OPM` with `/op`, and knocks it out when
+    /// the mode was inherited from an earlier one, as on the RGB path:
+    /// 2495.pdf page 5 draws an icon's white lines that way.
+    #[test]
+    fn overprinting_white_knocks_out_unless_its_mode_came_with_it() {
+        let white = |opm_paired| {
+            let DisplayElement::Fill { path, params } = cmyk(0.0, 0.0, 0.0, 0.0, true, 1) else {
+                unreachable!("cmyk is a fill")
+            };
+            DisplayElement::Fill {
+                path,
+                params: FillParams {
+                    opm_paired,
+                    ..params
+                },
+            }
+        };
+        assert_ink_near(
+            page_ink(vec![fill(PAGE), white(true)]),
+            PAGE,
+            1,
+            "white with its mode",
+        );
+        assert_ink_near(
+            page_ink(vec![fill(PAGE), white(false)]),
+            [0.0; 4],
+            1,
+            "white under an inherited mode",
+        );
+    }
+
+    /// An image's samples are its ink, mixed by its opacity.
+    #[test]
+    fn a_cmyk_image_mixes_its_samples() {
+        let DisplayElement::Image {
+            sample_data,
+            params,
+        } = cmyk_image(INK_B, false, 0)
+        else {
+            unreachable!()
+        };
+        let half = DisplayElement::Image {
+            sample_data,
+            params: ImageParams {
+                alpha: 0.5,
+                ..params
+            },
+        };
+        assert_ink_near(
+            page_ink(vec![fill(PAGE), half]),
+            over(PAGE, ink8(INK_B).map(|v| v as f64 / 255.0), 0.5),
+            2,
+            "image at half opacity",
+        );
+    }
+
+    /// A CMYK shading's stops are inks, and it runs between them in ink.
+    #[test]
+    fn a_cmyk_shading_runs_between_its_inks() {
+        let stop = |position: f64, ink: [f64; 4]| {
+            let [c, m, y, k] = ink;
+            ColorStop {
+                position,
+                color: DeviceColor::from_cmyk(c, m, y, k),
+                raw_components: ink.to_vec(),
+                source_components: Vec::new(),
+            }
+        };
+        let DisplayElement::AxialShading { params } =
+            axial(ShadingColorSpace::DeviceCMYK, stop(0.0, INK_A), false)
+        else {
+            unreachable!()
+        };
+        let shading = DisplayElement::AxialShading {
+            params: AxialShadingParams {
+                color_stops: vec![stop(0.0, INK_A), stop(1.0, INK_B)].into(),
+                alpha: 0.5,
+                ..params
+            },
+        };
+        // The middle pixel's centre, half a pixel past halfway.
+        let t = (SIZE as f64 / 2.0 + 0.5) / SIZE as f64;
+        let at = std::array::from_fn(|i| INK_A[i] + t * (INK_B[i] - INK_A[i]));
+        assert_ink_near(
+            page_ink(vec![fill(PAGE), shading]),
+            over(PAGE, at, 0.5),
+            2,
+            "shading at half opacity",
         );
     }
 }
