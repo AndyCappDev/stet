@@ -9,6 +9,7 @@
 
 use stet_graphics::device::ImageColorSpace;
 use stet_graphics::display_list::{DisplayElement, DisplayList};
+use stet_graphics::icc::IccCache;
 use stet_pdf_reader::PdfDocument;
 
 fn pdf_from(objects: &[String]) -> Vec<u8> {
@@ -34,7 +35,8 @@ fn pdf_from(objects: &[String]) -> Vec<u8> {
 }
 
 /// A page with the 1×1 image mask `/M` (object 5), the shading pattern
-/// `/P` and the ExtGState `/OP` (overprint, mode 1).
+/// `/P` and the ExtGState `/OP` (overprint, mode 1). CMYK shows through
+/// stet's own profile, whatever profile the machine has.
 fn page(content: &str) -> DisplayList {
     let pdf = pdf_from(&[
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
@@ -54,7 +56,9 @@ fn page(content: &str) -> DisplayList {
          /Filter /ASCIIHexDecode /Length 3 >>\nstream\n00>\nendstream"
             .into(),
     ]);
-    let doc = PdfDocument::from_bytes(&pdf).expect("fixture parses");
+    let mut icc = IccCache::new();
+    icc.load_cmyk_profile_bytes(include_bytes!("../src/default_cmyk.icc"));
+    let doc = PdfDocument::from_bytes_with_icc(&pdf, icc).expect("fixture parses");
     doc.render_page(0, 72.0).expect("page renders")
 }
 
@@ -88,7 +92,7 @@ fn each_paint_of_a_mask_takes_its_own_colour() {
         [
             Some(([1.0, 0.0, 0.0], false)),
             Some(([0.0, 0.0, 1.0], false)),
-            // Full black through the CMYK profile.
+            // Full black through stet's own profile.
             Some(([0.14, 0.12, 0.13], true)),
         ]
     );
