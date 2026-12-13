@@ -1156,102 +1156,34 @@ fn render_glyphshow(
         return glyphshow_type3(ctx, font_entity, glyph_name_id);
     }
 
-    // Get CharStrings dict
-    let cs_entity = ctx
-        .dicts
-        .get(font_entity, &DictKey::Name(ctx.name_cache.n_char_strings))
-        .and_then(|obj| match obj.value {
-            PsValue::Dict(e) => Some(e),
-            _ => None,
-        })
+    // Fonts with a `CharStrings` dictionary look the name up there, and
+    // show `.notdef` for a name they have no glyph for (PLRM, `glyphshow`).
+    let font = OutlineFont::current(ctx)?;
+    let glyph = font
+        .glyph(ctx, glyph_name_id, None)?
         .ok_or(PsError::InvalidFont)?;
-
-    // Look up charstring by glyph name
-    let cs_obj = ctx
-        .dicts
-        .get(cs_entity, &DictKey::Name(glyph_name_id))
-        .ok_or(PsError::Undefined)?;
-
-    let (cs_str_entity, cs_start, cs_len) = match cs_obj.value {
-        PsValue::String { entity, start, len } => (entity, start, len),
-        _ => return Err(PsError::InvalidFont),
-    };
-    let cs_bytes = ctx.strings.get(cs_str_entity, cs_start, cs_len).to_vec();
-
-    let font_matrix = read_font_matrix(ctx, font_entity);
 
     // Inverse-transform device-space current_point to user space
     let (dev_cpx, dev_cpy) = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
     let ictm = ctx.gstate.ctm.invert().ok_or(PsError::UndefinedResult)?;
     let (cur_x, cur_y) = ictm.transform_point(dev_cpx, dev_cpy);
     let ctm = ctx.gstate.ctm;
-    let (paint_type, stroke_width_dev) = get_paint_info(ctx, font_entity, &font_matrix, &ctm);
+    let (paint_type, stroke_width_dev) = get_paint_info(ctx, font_entity, &font.glyph_space, &ctm);
 
-    // Check glyph cache
-    let cached = ctx
-        .glyph_caches
-        .get(&font_entity)
-        .and_then(|gc| gc.by_name.get(&glyph_name_id))
-        .cloned();
-
-    let (segments, width_x, width_y) = if let Some(cg) = cached {
-        (cg.segments, cg.width_x, cg.width_y)
-    } else if font_type == 2 {
-        // Type 2 (CFF) charstring
-        let info = get_type2_info(ctx, font_entity)?;
-        let result = type2_charstring::execute_type2_charstring(
-            &cs_bytes,
-            &info.local_subrs,
-            &info.global_subrs,
-            info.default_width_x,
-            info.nominal_width_x,
-            false,
-        )
-        .map_err(|_| PsError::InvalidFont)?;
-
-        let segments = Arc::new(result.path.segments);
-        let cache = ctx.glyph_caches.entry(font_entity).or_default();
-        cache.by_name.insert(
-            glyph_name_id,
-            CachedGlyph {
-                segments: Arc::clone(&segments),
-                width_x: result.width_x,
-                width_y: result.width_y,
-            },
-        );
-        (segments, result.width_x, result.width_y)
-    } else {
-        // Type 1 charstring
-        let info = get_font_info(ctx)?;
-        let subrs = get_subrs(ctx, &info);
-        let result = run_type1_charstring(ctx, &info, &subrs, &cs_bytes)
-            .map_err(|_| PsError::InvalidFont)?;
-
-        let segments = Arc::new(result.path.segments);
-        let cache = ctx.glyph_caches.entry(font_entity).or_default();
-        cache.by_name.insert(
-            glyph_name_id,
-            CachedGlyph {
-                segments: Arc::clone(&segments),
-                width_x: result.width_x,
-                width_y: result.width_y,
-            },
-        );
-        (segments, result.width_x, result.width_y)
-    };
-
-    if !segments.is_empty() {
-        let user_path = transform_segments(&segments, &font_matrix, cur_x, cur_y);
+    if !glyph.segments.is_empty() {
+        let user_path = transform_segments(&glyph.segments, &font.glyph_space, cur_x, cur_y);
         let device_path = ctm_transform_path(&user_path, &ctm);
         push_glyph_element(ctx, device_path, paint_type, stroke_width_dev);
     }
 
-    let (wx, wy) = font_matrix.transform_delta(width_x, width_y);
+    let (wx, wy) = font
+        .glyph_space
+        .transform_delta(glyph.width.0, glyph.width.1);
     record_glyphshow(
         ctx,
         font_entity,
-        &font_matrix,
-        text_record::GlyphMetrics::FontBBox,
+        &font.glyph_space,
+        font.text_metrics(),
         glyph_name_id,
         (cur_x, cur_y),
         (wx, wy),
@@ -1474,27 +1406,19 @@ fn run_type1_charstring(
     )
 }
 
-/// Look up a Metrics dict width override for a character (PLRM 5.9.2).
-///
-/// Supports both dvips-style integer char code keys and PLRM-standard glyph name keys.
-/// Returns width in character space (needs FontMatrix transform by caller).
-fn get_metrics_width(
+/// The width a `Metrics` dictionary gives glyph `name`, shown with
+/// character code `code`, in glyph space (PLRM 5.9.2). dvips keys its
+/// entries by character code, which is looked up first.
+fn metrics_width(
     ctx: &Context,
-    info: &FontInfo,
-    glyph_name_id: stet_core::object::NameId,
-    char_code: u8,
+    metrics: EntityId,
+    name: stet_core::object::NameId,
+    code: Option<u8>,
 ) -> Option<f64> {
-    let metrics_entity = info.metrics_entity?;
+    let entry = code
+        .and_then(|c| ctx.dicts.get(metrics, &DictKey::Int(c as i64)))
+        .or_else(|| ctx.dicts.get(metrics, &DictKey::Name(name)))?;
 
-    // Try integer char code (dvips) first, then glyph name (PLRM standard)
-    let entry = ctx
-        .dicts
-        .get(metrics_entity, &DictKey::Int(char_code as i64))
-        .or_else(|| ctx.dicts.get(metrics_entity, &DictKey::Name(glyph_name_id)));
-
-    let entry = entry?;
-
-    // Extract numeric width from Metrics entry
     // PLRM formats: wx | [wx wy] | [llx lly wx wy]
     match entry.value {
         PsValue::Int(v) => Some(v as f64),
@@ -1512,6 +1436,301 @@ fn get_metrics_width(
             }
         }
         _ => None,
+    }
+}
+
+/// How a base font describes its glyphs, each under a name in its
+/// `CharStrings` dictionary (PLRM 5.9.3).
+enum OutlineKind {
+    /// A Type 1 font: a Type 1 charstring per name.
+    Type1 { info: FontInfo, subrs: Vec<Vec<u8>> },
+    /// A Type 2 (CFF) font: a Type 2 charstring per name.
+    Type2(Type2Info),
+    /// A Type 42 font: a TrueType glyph index per name, the glyph's
+    /// outline in the `sfnts` data or its `GlyphDirectory` (PLRM 5.8).
+    Type42 {
+        sfnt: Option<Vec<u8>>,
+        glyph_directory: Option<EntityId>,
+    },
+}
+
+/// A base font whose glyphs are outlines: Type 1, Type 2 or Type 42. `show`
+/// finds a code's glyph by the name its `Encoding` gives it, and
+/// `glyphshow` by the name it is given, both through
+/// [`OutlineFont::glyph`].
+struct OutlineFont {
+    entity: EntityId,
+    kind: OutlineKind,
+    /// Glyph space to the font's user space: its `FontMatrix`, after a
+    /// Type 42 font's units per em are scaled to one.
+    glyph_space: Matrix,
+    encoding: Option<EntityId>,
+    char_strings: Option<EntityId>,
+    metrics: Option<EntityId>,
+}
+
+/// A glyph of an [`OutlineFont`].
+struct OutlineGlyph {
+    /// Its outline, in glyph space.
+    segments: Arc<Vec<PathSegment>>,
+    /// How far it moves the current point, in glyph space: the width a
+    /// `Metrics` entry gives it, else its own.
+    width: (f64, f64),
+}
+
+impl OutlineFont {
+    /// The current font, which is a Type 1, Type 2 or Type 42 font.
+    fn current(ctx: &Context) -> Result<Self, PsError> {
+        let entity = match ctx.gstate.current_font.map(|f| f.value) {
+            Some(PsValue::Dict(e)) => e,
+            _ => return Err(PsError::InvalidFont),
+        };
+        let dict_entry = |key| match ctx.dicts.get(entity, &DictKey::Name(key)).map(|o| o.value) {
+            Some(PsValue::Dict(e)) => Some(e),
+            _ => None,
+        };
+        match font_type_of(ctx, entity) {
+            2 => {
+                let info = get_type2_info(ctx, entity)?;
+                Ok(Self {
+                    entity,
+                    glyph_space: info.font_matrix,
+                    encoding: Some(info.encoding_entity),
+                    char_strings: Some(info.charstrings_entity),
+                    metrics: info.metrics_entity,
+                    kind: OutlineKind::Type2(info),
+                })
+            }
+            42 => {
+                let sfnt = concatenate_sfnts_array(ctx, entity);
+                let upm = sfnt
+                    .as_ref()
+                    .map(|fd| truetype::get_units_per_em(fd) as f64)
+                    .unwrap_or(1000.0);
+                let glyph_space =
+                    read_font_matrix(ctx, entity).multiply(&Matrix::scale(1.0 / upm, 1.0 / upm));
+                let encoding = match ctx
+                    .dicts
+                    .get(entity, &DictKey::Name(ctx.name_cache.n_encoding))
+                    .map(|o| o.value)
+                {
+                    Some(PsValue::Array { entity, .. }) => Some(entity),
+                    _ => None,
+                };
+                let glyph_directory = ctx.names.find(b"GlyphDirectory").and_then(&dict_entry);
+                Ok(Self {
+                    entity,
+                    glyph_space,
+                    encoding,
+                    char_strings: dict_entry(ctx.name_cache.n_char_strings),
+                    // stet has never applied `Metrics` to a Type 42 font.
+                    metrics: None,
+                    kind: OutlineKind::Type42 {
+                        sfnt,
+                        glyph_directory,
+                    },
+                })
+            }
+            _ => {
+                let info = get_font_info(ctx)?;
+                let subrs = get_subrs(ctx, &info);
+                Ok(Self {
+                    entity,
+                    glyph_space: info.font_matrix,
+                    encoding: Some(info.encoding_entity),
+                    char_strings: Some(info.charstrings_entity),
+                    metrics: info.metrics_entity,
+                    kind: OutlineKind::Type1 { info, subrs },
+                })
+            }
+        }
+    }
+
+    /// The name the font's `Encoding` gives character code `code`.
+    fn encoded(&self, ctx: &Context, code: u8) -> Option<stet_core::object::NameId> {
+        match ctx.arrays.get_element(self.encoding?, code as u32).value {
+            PsValue::Name(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// How the text a glyph of this font shows is measured.
+    fn text_metrics(&self) -> text_record::GlyphMetrics {
+        match &self.kind {
+            OutlineKind::Type42 { sfnt, .. } => text_record::truetype_metrics(sfnt.as_deref()),
+            _ => text_record::GlyphMetrics::FontBBox,
+        }
+    }
+
+    /// The glyph named `name`, shown with character code `code` if a show
+    /// operator gave one. A name the font has no glyph for shows its
+    /// `.notdef` glyph (PLRM, `glyphshow`; Ghostscript does the same for
+    /// `show`), and a Type 42 font with no `.notdef` entry its glyph 0, the
+    /// one TrueType reserves for it. `None` when a charstring font has
+    /// neither glyph, or gives one as something other than a charstring.
+    fn glyph(
+        &self,
+        ctx: &mut Context,
+        name: stet_core::object::NameId,
+        code: Option<u8>,
+    ) -> Result<Option<OutlineGlyph>, PsError> {
+        let Some((segments, mut width)) = (match &self.kind {
+            OutlineKind::Type42 {
+                sfnt,
+                glyph_directory,
+            } => Some(self.truetype_glyph(ctx, sfnt.as_deref(), *glyph_directory, name)),
+            _ => self.charstring_glyph(ctx, name)?,
+        }) else {
+            return Ok(None);
+        };
+        if let Some(w) = self
+            .metrics
+            .and_then(|metrics| metrics_width(ctx, metrics, name, code))
+        {
+            width = (w, 0.0);
+        }
+        Ok(Some(OutlineGlyph { segments, width }))
+    }
+
+    /// The outline and width of a Type 1 or Type 2 glyph, built once and
+    /// cached under the name it is found by.
+    #[expect(clippy::type_complexity)]
+    fn charstring_glyph(
+        &self,
+        ctx: &mut Context,
+        name: stet_core::object::NameId,
+    ) -> Result<Option<(Arc<Vec<PathSegment>>, (f64, f64))>, PsError> {
+        let Some(char_strings) = self.char_strings else {
+            return Ok(None);
+        };
+        let notdef = ctx.name_cache.n_notdef;
+        let name = if ctx.dicts.get(char_strings, &DictKey::Name(name)).is_some() {
+            name
+        } else {
+            notdef
+        };
+        if let Some(cg) = ctx
+            .glyph_caches
+            .get(&self.entity)
+            .and_then(|gc| gc.by_name.get(&name))
+        {
+            return Ok(Some((Arc::clone(&cg.segments), (cg.width_x, cg.width_y))));
+        }
+        let Some(PsValue::String { entity, start, len }) = ctx
+            .dicts
+            .get(char_strings, &DictKey::Name(name))
+            .map(|o| o.value)
+        else {
+            return Ok(None);
+        };
+        let charstring = ctx.strings.get(entity, start, len).to_vec();
+        let (path, width) = match &self.kind {
+            OutlineKind::Type1 { info, subrs } => {
+                let result = run_type1_charstring(ctx, info, subrs, &charstring)
+                    .map_err(|_| PsError::InvalidFont)?;
+                (result.path, (result.width_x, result.width_y))
+            }
+            OutlineKind::Type2(info) => {
+                let result = type2_charstring::execute_type2_charstring(
+                    &charstring,
+                    &info.local_subrs,
+                    &info.global_subrs,
+                    info.default_width_x,
+                    info.nominal_width_x,
+                    false,
+                )
+                .map_err(|_| PsError::InvalidFont)?;
+                (result.path, (result.width_x, result.width_y))
+            }
+            OutlineKind::Type42 { .. } => return Ok(None),
+        };
+        let segments = Arc::new(path.segments);
+        ctx.glyph_caches
+            .entry(self.entity)
+            .or_default()
+            .by_name
+            .insert(
+                name,
+                CachedGlyph {
+                    segments: Arc::clone(&segments),
+                    width_x: width.0,
+                    width_y: width.1,
+                },
+            );
+        Ok(Some((segments, width)))
+    }
+
+    /// The outline and width of a Type 42 glyph, built once and cached
+    /// under its glyph index. Its outline is the `GlyphDirectory` entry
+    /// for the index if the font has one (PScript5 fonts do), else the
+    /// `sfnts` data's; its width the `hmtx` advance.
+    fn truetype_glyph(
+        &self,
+        ctx: &mut Context,
+        sfnt: Option<&[u8]>,
+        glyph_directory: Option<EntityId>,
+        name: stet_core::object::NameId,
+    ) -> (Arc<Vec<PathSegment>>, (f64, f64)) {
+        let notdef = ctx.name_cache.n_notdef;
+        let gid = self
+            .char_strings
+            .and_then(|cs| {
+                ctx.dicts
+                    .get(cs, &DictKey::Name(name))
+                    .or_else(|| ctx.dicts.get(cs, &DictKey::Name(notdef)))
+            })
+            .and_then(|o| o.as_i32())
+            .and_then(|gid| u16::try_from(gid).ok())
+            .unwrap_or(0);
+        if let Some(cg) = ctx
+            .glyph_caches
+            .get(&self.entity)
+            .and_then(|gc| gc.by_gid.get(&gid))
+        {
+            return (Arc::clone(&cg.segments), (cg.width_x, cg.width_y));
+        }
+        let glyf = |gid: u16| -> Option<Vec<u8>> {
+            if let Some(gd) = glyph_directory {
+                return match ctx
+                    .dicts
+                    .get(gd, &DictKey::Int(gid as i64))
+                    .map(|o| o.value)
+                {
+                    Some(PsValue::String { entity, start, len }) => {
+                        Some(ctx.strings.get(entity, start, len).to_vec())
+                    }
+                    _ => None,
+                };
+            }
+            sfnt.and_then(|fd| truetype::get_glyf_data(fd, gid))
+        };
+        let segments = match glyf(gid) {
+            Some(bytes) if bytes.len() >= 10 => {
+                // A composite glyph's parts may be in either place.
+                let resolver = |gid: u16| -> Option<Vec<u8>> {
+                    glyf(gid).or_else(|| sfnt.and_then(|fd| truetype::get_glyf_data(fd, gid)))
+                };
+                truetype::parse_glyf_to_path(&bytes, &resolver).segments
+            }
+            _ => Vec::new(),
+        };
+        let advance = sfnt
+            .and_then(|fd| truetype::get_advance_width(fd, gid))
+            .unwrap_or(500) as f64;
+        let segments = Arc::new(segments);
+        ctx.glyph_caches
+            .entry(self.entity)
+            .or_default()
+            .by_gid
+            .insert(
+                gid,
+                CachedGlyph {
+                    segments: Arc::clone(&segments),
+                    width_x: advance,
+                    width_y: 0.0,
+                },
+            );
+        (segments, (advance, 0.0))
     }
 }
 
@@ -1570,8 +1789,8 @@ fn render_show(
     }
 
     // Type 0 (composite) and Type 42 (TrueType)
-    if font_type == 0 || font_type == 42 {
-        return as_root(ctx, font_type == 0, |ctx| {
+    if font_type == 0 {
+        return as_root(ctx, true, |ctx| {
             render_show_composite(
                 ctx,
                 font_entity,
@@ -1585,20 +1804,6 @@ fn render_show(
         });
     }
 
-    // Type 2 (CFF)
-    if font_type == 2 {
-        return render_show_type2(
-            ctx,
-            font_entity,
-            bytes,
-            extra_ax,
-            extra_ay,
-            width_char,
-            cx,
-            cy,
-        );
-    }
-
     // Determine if this is a spacing-adjusted show (ashow/widthshow/awidthshow)
     let is_adjusted = extra_ax != 0.0 || extra_ay != 0.0 || width_char >= 0;
 
@@ -1608,8 +1813,7 @@ fn render_show(
         emit_text_element(ctx, bytes.to_vec(), font_entity, font_type, None);
     }
 
-    let info = get_font_info(ctx)?;
-    let subrs = get_subrs(ctx, &info);
+    let font = OutlineFont::current(ctx)?;
 
     // Inverse-transform device-space current_point to user space for advancement math
     let (dev_cpx, dev_cpy) = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
@@ -1617,10 +1821,7 @@ fn render_show(
     let (mut cur_x, mut cur_y) = ictm.transform_point(dev_cpx, dev_cpy);
 
     let ctm = ctx.gstate.ctm;
-    let (paint_type, stroke_width_dev) =
-        get_paint_info(ctx, info.font_entity, &info.font_matrix, &ctm);
-
-    let font_entity_for_cache = info.font_entity;
+    let (paint_type, stroke_width_dev) = get_paint_info(ctx, font.entity, &font.glyph_space, &ctm);
 
     for &byte in bytes {
         // For adjusted shows: emit per-character Text with exact device position
@@ -1634,75 +1835,29 @@ fn render_show(
                 Some((dev_x, dev_y)),
             );
         }
-        // Look up glyph name from encoding
-        let glyph_name_obj = ctx.arrays.get_element(info.encoding_entity, byte as u32);
-        let glyph_name_id = match glyph_name_obj.value {
-            PsValue::Name(id) => id,
-            _ => continue,
+        let Some(glyph_name_id) = font.encoded(ctx, byte) else {
+            continue;
         };
-
-        // Check glyph cache first
-        let cached = ctx
-            .glyph_caches
-            .get(&font_entity_for_cache)
-            .and_then(|gc| gc.by_name.get(&glyph_name_id))
-            .cloned();
-
-        let (segments, width_x, width_y) = if let Some(cg) = cached {
-            (cg.segments, cg.width_x, cg.width_y)
-        } else {
-            // Look up charstring (works for both .notdef and regular glyphs)
-            let cs_key = DictKey::Name(glyph_name_id);
-            let cs_obj = match ctx.dicts.get(info.charstrings_entity, &cs_key) {
-                Some(obj) => obj,
-                None => continue, // glyph not in font
-            };
-
-            let (cs_entity, cs_start, cs_len) = match cs_obj.value {
-                PsValue::String { entity, start, len } => (entity, start, len),
-                _ => continue,
-            };
-
-            let cs_bytes = ctx.strings.get(cs_entity, cs_start, cs_len).to_vec();
-
-            let result = run_type1_charstring(ctx, &info, &subrs, &cs_bytes)
-                .map_err(|_| PsError::InvalidFont)?;
-
-            let segments = Arc::new(result.path.segments);
-            // Store in cache
-            let cache = ctx.glyph_caches.entry(font_entity_for_cache).or_default();
-            cache.by_name.insert(
-                glyph_name_id,
-                CachedGlyph {
-                    segments: Arc::clone(&segments),
-                    width_x: result.width_x,
-                    width_y: result.width_y,
-                },
-            );
-            (segments, result.width_x, result.width_y)
+        let Some(glyph) = font.glyph(ctx, glyph_name_id, Some(byte))? else {
+            continue;
         };
 
         // Transform glyph path: glyph space → user space (FontMatrix), then → device space (CTM)
-        if !segments.is_empty() {
-            let user_path = transform_segments(&segments, &info.font_matrix, cur_x, cur_y);
+        if !glyph.segments.is_empty() {
+            let user_path = transform_segments(&glyph.segments, &font.glyph_space, cur_x, cur_y);
             let device_path = ctm_transform_path(&user_path, &ctm);
             push_glyph_element(ctx, device_path, paint_type, stroke_width_dev);
         }
 
-        // Advance currentpoint: use Metrics override if present, else charstring width
-        let (wx, wy) = if let Some(metrics_wx) = get_metrics_width(ctx, &info, glyph_name_id, byte)
-        {
-            // Metrics widths are in character space — transform through FontMatrix
-            info.font_matrix.transform_delta(metrics_wx, 0.0)
-        } else {
-            info.font_matrix.transform_delta(width_x, width_y)
-        };
+        let (wx, wy) = font
+            .glyph_space
+            .transform_delta(glyph.width.0, glyph.width.1);
         text_record::record_glyph(
             ctx,
             text_record::Glyph {
-                font: info.font_entity,
-                glyph_space: info.font_matrix,
-                metrics: text_record::GlyphMetrics::FontBBox,
+                font: font.entity,
+                glyph_space: font.glyph_space,
+                metrics: font.text_metrics(),
                 code: byte as u32,
                 text: text_record::GlyphText::Name(glyph_name_id),
                 origin: (cur_x, cur_y),
@@ -1860,339 +2015,6 @@ fn get_type2_info(ctx: &Context, font_entity: EntityId) -> Result<Type2Info, PsE
     })
 }
 
-/// Render show for Type 2 (CFF) fonts.
-#[expect(clippy::too_many_arguments)]
-fn render_show_type2(
-    ctx: &mut Context,
-    font_entity: EntityId,
-    bytes: &[u8],
-    extra_ax: f64,
-    extra_ay: f64,
-    width_char: i64,
-    cx: f64,
-    cy: f64,
-) -> Result<(), PsError> {
-    let is_adjusted = extra_ax != 0.0 || extra_ay != 0.0 || width_char >= 0;
-
-    if !is_adjusted {
-        emit_text_element(ctx, bytes.to_vec(), font_entity, 2, None);
-    }
-
-    let info = get_type2_info(ctx, font_entity)?;
-
-    let (dev_cpx, dev_cpy) = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
-    let ictm = ctx.gstate.ctm.invert().ok_or(PsError::UndefinedResult)?;
-    let (mut cur_x, mut cur_y) = ictm.transform_point(dev_cpx, dev_cpy);
-    let ctm = ctx.gstate.ctm;
-    let (paint_type, stroke_width_dev) = get_paint_info(ctx, font_entity, &info.font_matrix, &ctm);
-
-    for &byte in bytes {
-        if is_adjusted {
-            let (dev_x, dev_y) = ctm.transform_point(cur_x, cur_y);
-            emit_text_element(ctx, vec![byte], font_entity, 2, Some((dev_x, dev_y)));
-        }
-        // Look up glyph name from encoding
-        let glyph_name_obj = ctx.arrays.get_element(info.encoding_entity, byte as u32);
-        let glyph_name_id = match glyph_name_obj.value {
-            PsValue::Name(id) => id,
-            _ => continue,
-        };
-
-        // Check glyph cache
-        let cached = ctx
-            .glyph_caches
-            .get(&font_entity)
-            .and_then(|gc| gc.by_name.get(&glyph_name_id))
-            .cloned();
-
-        let (segments, width_x, width_y) = if let Some(cg) = cached {
-            (cg.segments, cg.width_x, cg.width_y)
-        } else {
-            // Look up charstring
-            let cs_key = DictKey::Name(glyph_name_id);
-            let cs_obj = match ctx.dicts.get(info.charstrings_entity, &cs_key) {
-                Some(obj) => obj,
-                None => continue,
-            };
-
-            let (cs_entity, cs_start, cs_len) = match cs_obj.value {
-                PsValue::String { entity, start, len } => (entity, start, len),
-                _ => continue,
-            };
-
-            let cs_bytes = ctx.strings.get(cs_entity, cs_start, cs_len).to_vec();
-
-            // Execute Type 2 charstring
-            let result = type2_charstring::execute_type2_charstring(
-                &cs_bytes,
-                &info.local_subrs,
-                &info.global_subrs,
-                info.default_width_x,
-                info.nominal_width_x,
-                false,
-            )
-            .map_err(|_| PsError::InvalidFont)?;
-
-            let segments = Arc::new(result.path.segments);
-            let cache = ctx.glyph_caches.entry(font_entity).or_default();
-            cache.by_name.insert(
-                glyph_name_id,
-                CachedGlyph {
-                    segments: Arc::clone(&segments),
-                    width_x: result.width_x,
-                    width_y: result.width_y,
-                },
-            );
-            (segments, result.width_x, result.width_y)
-        };
-
-        // Transform glyph path
-        if !segments.is_empty() {
-            let user_path = transform_segments(&segments, &info.font_matrix, cur_x, cur_y);
-            let device_path = ctm_transform_path(&user_path, &ctm);
-            push_glyph_element(ctx, device_path, paint_type, stroke_width_dev);
-        }
-
-        // Advance currentpoint
-        let (wx, wy) = if let Some(metrics_entity) = info.metrics_entity {
-            if let Some(mw) = get_metrics_width_type2(ctx, metrics_entity, glyph_name_id, byte) {
-                info.font_matrix.transform_delta(mw, 0.0)
-            } else {
-                info.font_matrix.transform_delta(width_x, width_y)
-            }
-        } else {
-            info.font_matrix.transform_delta(width_x, width_y)
-        };
-        text_record::record_glyph(
-            ctx,
-            text_record::Glyph {
-                font: font_entity,
-                glyph_space: info.font_matrix,
-                metrics: text_record::GlyphMetrics::FontBBox,
-                code: byte as u32,
-                text: text_record::GlyphText::Name(glyph_name_id),
-                origin: (cur_x, cur_y),
-                width: (wx, wy),
-                vertical: false,
-            },
-        );
-        cur_x += wx + extra_ax;
-        cur_y += wy + extra_ay;
-
-        if byte as i64 == width_char {
-            cur_x += cx;
-            cur_y += cy;
-        }
-    }
-
-    let (dev_x, dev_y) = ctm.transform_point(cur_x, cur_y);
-    ctx.gstate.current_point = Some((dev_x, dev_y));
-    Ok(())
-}
-
-/// Measure string width for Type 2 (CFF) fonts.
-fn measure_string_width_type2(
-    ctx: &mut Context,
-    font_entity: EntityId,
-    bytes: &[u8],
-) -> Result<(f64, f64), PsError> {
-    let info = get_type2_info(ctx, font_entity)?;
-
-    let mut total_wx = 0.0;
-    let mut total_wy = 0.0;
-
-    for &byte in bytes {
-        let glyph_name_obj = ctx.arrays.get_element(info.encoding_entity, byte as u32);
-        let glyph_name_id = match glyph_name_obj.value {
-            PsValue::Name(id) => id,
-            _ => continue,
-        };
-
-        // Check glyph cache for width
-        let cached_width = ctx
-            .glyph_caches
-            .get(&font_entity)
-            .and_then(|gc| gc.by_name.get(&glyph_name_id))
-            .map(|cg| (cg.width_x, cg.width_y));
-
-        let (width_x, width_y) = if let Some(w) = cached_width {
-            w
-        } else {
-            let cs_key = DictKey::Name(glyph_name_id);
-            let cs_obj = match ctx.dicts.get(info.charstrings_entity, &cs_key) {
-                Some(obj) => obj,
-                None => continue,
-            };
-
-            let (cs_entity, cs_start, cs_len) = match cs_obj.value {
-                PsValue::String { entity, start, len } => (entity, start, len),
-                _ => continue,
-            };
-
-            let cs_bytes = ctx.strings.get(cs_entity, cs_start, cs_len).to_vec();
-
-            // Execute with width_only=false to cache full path for later use
-            let result = type2_charstring::execute_type2_charstring(
-                &cs_bytes,
-                &info.local_subrs,
-                &info.global_subrs,
-                info.default_width_x,
-                info.nominal_width_x,
-                false,
-            )
-            .map_err(|_| PsError::InvalidFont)?;
-
-            let cache = ctx.glyph_caches.entry(font_entity).or_default();
-            cache
-                .by_name
-                .entry(glyph_name_id)
-                .or_insert_with(|| CachedGlyph {
-                    segments: Arc::new(result.path.segments),
-                    width_x: result.width_x,
-                    width_y: result.width_y,
-                });
-            (result.width_x, result.width_y)
-        };
-
-        let (wx, wy) = if let Some(metrics_entity) = info.metrics_entity {
-            if let Some(mw) = get_metrics_width_type2(ctx, metrics_entity, glyph_name_id, byte) {
-                info.font_matrix.transform_delta(mw, 0.0)
-            } else {
-                info.font_matrix.transform_delta(width_x, width_y)
-            }
-        } else {
-            info.font_matrix.transform_delta(width_x, width_y)
-        };
-        total_wx += wx;
-        total_wy += wy;
-    }
-
-    Ok((total_wx, total_wy))
-}
-
-/// Render charpath for Type 2 (CFF) fonts.
-fn render_charpath_type2(
-    ctx: &mut Context,
-    font_entity: EntityId,
-    bytes: &[u8],
-) -> Result<(), PsError> {
-    let info = get_type2_info(ctx, font_entity)?;
-
-    let (dev_cpx, dev_cpy) = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
-    let ictm = ctx.gstate.ctm.invert().ok_or(PsError::UndefinedResult)?;
-    let (mut cur_x, mut cur_y) = ictm.transform_point(dev_cpx, dev_cpy);
-    let ctm = ctx.gstate.ctm;
-
-    for &byte in bytes {
-        let glyph_name_obj = ctx.arrays.get_element(info.encoding_entity, byte as u32);
-        let glyph_name_id = match glyph_name_obj.value {
-            PsValue::Name(id) => id,
-            _ => continue,
-        };
-
-        // Check glyph cache
-        let cached = ctx
-            .glyph_caches
-            .get(&font_entity)
-            .and_then(|gc| gc.by_name.get(&glyph_name_id))
-            .cloned();
-
-        let (segments, width_x, width_y) = if let Some(cg) = cached {
-            (cg.segments, cg.width_x, cg.width_y)
-        } else {
-            let cs_key = DictKey::Name(glyph_name_id);
-            let cs_obj = match ctx.dicts.get(info.charstrings_entity, &cs_key) {
-                Some(obj) => obj,
-                None => continue,
-            };
-
-            let (cs_entity, cs_start, cs_len) = match cs_obj.value {
-                PsValue::String { entity, start, len } => (entity, start, len),
-                _ => continue,
-            };
-
-            let cs_bytes = ctx.strings.get(cs_entity, cs_start, cs_len).to_vec();
-
-            let result = type2_charstring::execute_type2_charstring(
-                &cs_bytes,
-                &info.local_subrs,
-                &info.global_subrs,
-                info.default_width_x,
-                info.nominal_width_x,
-                false,
-            )
-            .map_err(|_| PsError::InvalidFont)?;
-
-            let segments = Arc::new(result.path.segments);
-            let cache = ctx.glyph_caches.entry(font_entity).or_default();
-            cache.by_name.insert(
-                glyph_name_id,
-                CachedGlyph {
-                    segments: Arc::clone(&segments),
-                    width_x: result.width_x,
-                    width_y: result.width_y,
-                },
-            );
-            (segments, result.width_x, result.width_y)
-        };
-
-        // Append device-space glyph path to current path
-        if !segments.is_empty() {
-            let user_path = transform_segments(&segments, &info.font_matrix, cur_x, cur_y);
-            let device_path = ctm_transform_path(&user_path, &ctm);
-
-            let mut segs_iter = device_path.segments.into_iter();
-            if let Some(first_seg) = segs_iter.next() {
-                if let PathSegment::MoveTo(x, y) = first_seg {
-                    crate::path_ops::path_moveto(&mut ctx.gstate.path, x, y);
-                } else {
-                    ctx.gstate.path.segments.push(first_seg);
-                }
-                ctx.gstate.path.segments.extend(segs_iter);
-            }
-        }
-
-        let (wx, wy) = info.font_matrix.transform_delta(width_x, width_y);
-        cur_x += wx;
-        cur_y += wy;
-    }
-
-    let (dev_x, dev_y) = ctm.transform_point(cur_x, cur_y);
-    ctx.gstate.current_point = Some((dev_x, dev_y));
-    Ok(())
-}
-
-/// Look up a Metrics dict width override for Type 2 fonts.
-fn get_metrics_width_type2(
-    ctx: &Context,
-    metrics_entity: EntityId,
-    glyph_name_id: stet_core::object::NameId,
-    char_code: u8,
-) -> Option<f64> {
-    let entry = ctx
-        .dicts
-        .get(metrics_entity, &DictKey::Int(char_code as i64))
-        .or_else(|| ctx.dicts.get(metrics_entity, &DictKey::Name(glyph_name_id)));
-
-    let entry = entry?;
-
-    match entry.value {
-        PsValue::Int(v) => Some(v as f64),
-        PsValue::Real(v) => Some(v),
-        PsValue::Array { entity, start, len } => {
-            let elems = ctx.arrays.get(entity, start, len);
-            if len == 4 {
-                elems[2].as_f64()
-            } else if len >= 2 {
-                elems[0].as_f64()
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
 /// Read a FontMatrix from a font dictionary, returning a Matrix.
 fn read_font_matrix(ctx: &Context, dict_entity: EntityId) -> Matrix {
     let fm_obj = match ctx
@@ -2241,7 +2063,7 @@ fn concatenate_sfnts_array(ctx: &Context, dict_entity: EntityId) -> Option<Vec<u
     Some(truetype::concatenate_sfnts(&strings))
 }
 
-/// Render show for Type 0 (composite) and Type 42 (TrueType) fonts.
+/// Render show for Type 0 (composite) fonts.
 ///
 /// For Type 0 fonts with CIDFont Type 42 descendants, parses TrueType glyf
 /// data from GlyphDirectory, converts quadratic B-splines to cubic Bezier
@@ -2261,258 +2083,59 @@ fn render_show_composite(
         return Ok(());
     }
 
-    let font_type = ctx
-        .dicts
-        .get(font_entity, &DictKey::Name(ctx.name_cache.n_font_type))
-        .and_then(|obj| obj.as_i32())
-        .unwrap_or(1);
-
     let type0_fm = read_font_matrix(ctx, font_entity);
 
-    // Inverse-transform device-space current_point to user space
-    let (dev_cpx, dev_cpy) = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
-    let ictm = ctx.gstate.ctm.invert().ok_or(PsError::UndefinedResult)?;
-    let (mut cur_x, mut cur_y) = ictm.transform_point(dev_cpx, dev_cpy);
-    let ctm = ctx.gstate.ctm;
+    // Each descendant's run moves the current point, from a point that must
+    // exist and under a CTM that must be invertible, as for any show.
+    ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
+    ctx.gstate.ctm.invert().ok_or(PsError::UndefinedResult)?;
 
-    if font_type == 0 {
-        // For Type 0, CMap-decode bytes to CIDs first for proper Text emission.
-        // Text elements are emitted per-character inside the CID loop below.
-        // --- Type 0 composite font ---
+    // For Type 0, CMap-decode bytes to CIDs first for proper Text emission.
+    // Text elements are emitted per-character inside the CID loop below.
+    // --- Type 0 composite font ---
 
-        // Read WMode from root Type 0 font (default 0 = horizontal)
-        let wmode = ctx
-            .dicts
-            .get(font_entity, &DictKey::Name(ctx.name_cache.n_wmode))
-            .and_then(|o| o.as_i32())
-            .unwrap_or(0);
+    // Read WMode from root Type 0 font (default 0 = horizontal)
+    let wmode = ctx
+        .dicts
+        .get(font_entity, &DictKey::Name(ctx.name_cache.n_wmode))
+        .and_then(|o| o.as_i32())
+        .unwrap_or(0);
 
-        // Each code is drawn by the descendant its mapping names (PLRM
-        // 5.10.1, 5.11.4). Inside a `cshow` procedure the code has already
-        // been mapped, to a CID of font 0.
-        let codes = match ctx.cshow_pending_cid.take() {
-            Some(cid) => {
-                let code = ctx
-                    .cshow_pending_code
-                    .take()
-                    .unwrap_or_else(|| code_value(bytes));
-                vec![ShownCode::cid(code, cid)]
-            }
-            None => type0_codes(ctx, font_entity, bytes)?,
-        };
-        let spacing = Spacing {
-            ax: extra_ax,
-            ay: extra_ay,
-            width_char,
-            cx,
-            cy,
-        };
-        for run in codes.chunk_by(|a, b| a.target.font == b.target.font) {
-            let desc = descendant(ctx, font_entity, run[0].target.font)?;
-            match desc {
-                Descendant::Cid(cidfont_entity) => show_cid_run(
-                    ctx,
-                    (font_entity, run[0].target.font),
-                    (cidfont_entity, cidfont_entity),
-                    wmode,
-                    &type0_fm,
-                    run,
-                    &spacing,
-                )?,
-                Descendant::Base(base) => show_base_run(ctx, base, &type0_fm, run, &spacing)?,
-            }
+    // Each code is drawn by the descendant its mapping names (PLRM
+    // 5.10.1, 5.11.4). Inside a `cshow` procedure the code has already
+    // been mapped, to a CID of font 0.
+    let codes = match ctx.cshow_pending_cid.take() {
+        Some(cid) => {
+            let code = ctx
+                .cshow_pending_code
+                .take()
+                .unwrap_or_else(|| code_value(bytes));
+            vec![ShownCode::cid(code, cid)]
         }
-        return Ok(());
-    } else {
-        // Type 42 simple TrueType font (non-composite)
-        // Emit Text element with raw bytes (single-byte encoding)
-        emit_text_element(ctx, bytes.to_vec(), font_entity, font_type, None);
-
-        let font_data = concatenate_sfnts_array(ctx, font_entity);
-        let upm = font_data
-            .as_ref()
-            .map(|fd| truetype::get_units_per_em(fd) as f64)
-            .unwrap_or(1000.0);
-
-        let em_scale = Matrix::scale(1.0 / upm, 1.0 / upm);
-        let combined_fm = type0_fm.multiply(&em_scale);
-        let (paint_type, stroke_width_dev) = get_paint_info(ctx, font_entity, &combined_fm, &ctm);
-
-        // Get GlyphDirectory dict (PScript5.dll stores per-glyph data here
-        // instead of in the sfnts glyf table)
-        let gd_name = ctx.names.intern(b"GlyphDirectory");
-        let glyph_dir_entity = ctx
-            .dicts
-            .get(font_entity, &DictKey::Name(gd_name))
-            .and_then(|obj| match obj.value {
-                PsValue::Dict(e) => Some(e),
-                _ => None,
-            });
-
-        // Get CharStrings dict for glyph name → GID mapping
-        let cs_entity = ctx
-            .dicts
-            .get(font_entity, &DictKey::Name(ctx.name_cache.n_char_strings))
-            .and_then(|obj| match obj.value {
-                PsValue::Dict(e) => Some(e),
-                _ => None,
-            });
-
-        // Get Encoding array
-        let enc_entity = ctx
-            .dicts
-            .get(font_entity, &DictKey::Name(ctx.name_cache.n_encoding))
-            .and_then(|obj| match obj.value {
-                PsValue::Array { entity, .. } => Some(entity),
-                _ => None,
-            });
-
-        for &byte in bytes {
-            // The glyph's width, once found, and its name for its text.
-            let mut width = None;
-            let mut shown_name = None;
-
-            // Look up glyph name from Encoding, then GID from CharStrings
-            if let (Some(enc_ent), Some(cs_ent)) = (enc_entity, cs_entity) {
-                let glyph_name_obj = ctx.arrays.get_element(enc_ent, byte as u32);
-                if let PsValue::Name(glyph_name_id) = glyph_name_obj.value {
-                    shown_name = Some(glyph_name_id);
-                    let cs_key = DictKey::Name(glyph_name_id);
-                    if let Some(gid_obj) = ctx.dicts.get(cs_ent, &cs_key) {
-                        let gid = gid_obj.as_i32().unwrap_or(0) as u16;
-
-                        // Check glyph cache by GID
-                        let cached = ctx
-                            .glyph_caches
-                            .get(&font_entity)
-                            .and_then(|gc| gc.by_gid.get(&gid))
-                            .cloned();
-
-                        if let Some(cg) = cached {
-                            if !cg.segments.is_empty() {
-                                let user_path =
-                                    transform_segments(&cg.segments, &combined_fm, cur_x, cur_y);
-                                let device_path = ctm_transform_path(&user_path, &ctm);
-                                push_glyph_element(ctx, device_path, paint_type, stroke_width_dev);
-                            }
-                            width = Some(combined_fm.transform_delta(cg.width_x, 0.0));
-                        } else {
-                            // Get glyf data: try GlyphDirectory first, then sfnts
-                            let glyf_bytes = if let Some(gd_entity) = glyph_dir_entity {
-                                ctx.dicts
-                                    .get(gd_entity, &DictKey::Int(gid as i64))
-                                    .and_then(|obj| match obj.value {
-                                        PsValue::String { entity, start, len } => {
-                                            Some(ctx.strings.get(entity, start, len).to_vec())
-                                        }
-                                        _ => None,
-                                    })
-                            } else {
-                                font_data
-                                    .as_ref()
-                                    .and_then(|fd| truetype::get_glyf_data(fd, gid))
-                            };
-
-                            if let Some(ref glyf_bytes) = glyf_bytes
-                                && glyf_bytes.len() >= 10
-                            {
-                                let glyf_path = {
-                                    let dicts = &ctx.dicts;
-                                    let strings = &ctx.strings;
-                                    let gd = glyph_dir_entity;
-                                    let fd_ref = font_data.as_deref();
-                                    let resolver = |gid: u16| -> Option<Vec<u8>> {
-                                        if let Some(gd_entity) = gd {
-                                            let key = DictKey::Int(gid as i64);
-                                            if let Some(obj) = dicts.get(gd_entity, &key)
-                                                && let PsValue::String { entity, start, len } =
-                                                    obj.value
-                                            {
-                                                return Some(
-                                                    strings.get(entity, start, len).to_vec(),
-                                                );
-                                            }
-                                        }
-                                        fd_ref.and_then(|fd| truetype::get_glyf_data(fd, gid))
-                                    };
-                                    truetype::parse_glyf_to_path(glyf_bytes, &resolver)
-                                };
-
-                                let segments = Arc::new(glyf_path.segments);
-                                if !segments.is_empty() {
-                                    let user_path =
-                                        transform_segments(&segments, &combined_fm, cur_x, cur_y);
-                                    let device_path = ctm_transform_path(&user_path, &ctm);
-                                    push_glyph_element(
-                                        ctx,
-                                        device_path,
-                                        paint_type,
-                                        stroke_width_dev,
-                                    );
-                                }
-                                // Cache with advance width
-                                let advance = font_data
-                                    .as_ref()
-                                    .and_then(|fd| truetype::get_advance_width(fd, gid))
-                                    .unwrap_or(500);
-                                let cache = ctx.glyph_caches.entry(font_entity).or_default();
-                                cache.by_gid.insert(
-                                    gid,
-                                    CachedGlyph {
-                                        segments,
-                                        width_x: advance as f64,
-                                        width_y: 0.0,
-                                    },
-                                );
-                            }
-
-                            // Advance by actual hmtx width (even if glyf data was
-                            // missing or too short — e.g. space has no outlines)
-                            let advance = font_data
-                                .as_ref()
-                                .and_then(|fd| truetype::get_advance_width(fd, gid))
-                                .unwrap_or(500);
-                            width = Some(combined_fm.transform_delta(advance as f64, 0.0));
-                        } // close else (cache miss)
-                    }
-                }
-            }
-
-            let (wx, wy) = match width {
-                Some(width) => width,
-                // Fallback: advance by default width
-                None => (combined_fm.transform_delta(500.0, 0.0).0, 0.0),
-            };
-            if ctx.text_capture.is_some() {
-                text_record::record_glyph(
-                    ctx,
-                    text_record::Glyph {
-                        font: font_entity,
-                        glyph_space: combined_fm,
-                        metrics: text_record::truetype_metrics(font_data.as_deref()),
-                        code: byte as u32,
-                        text: match shown_name {
-                            Some(id) => text_record::GlyphText::Name(id),
-                            None => text_record::GlyphText::None,
-                        },
-                        origin: (cur_x, cur_y),
-                        width: (wx, wy),
-                        vertical: false,
-                    },
-                );
-            }
-            cur_x += wx + extra_ax;
-            cur_y += wy + extra_ay;
-
-            if byte as i64 == width_char {
-                cur_x += cx;
-                cur_y += cy;
-            }
+        None => type0_codes(ctx, font_entity, bytes)?,
+    };
+    let spacing = Spacing {
+        ax: extra_ax,
+        ay: extra_ay,
+        width_char,
+        cx,
+        cy,
+    };
+    for run in codes.chunk_by(|a, b| a.target.font == b.target.font) {
+        let desc = descendant(ctx, font_entity, run[0].target.font)?;
+        match desc {
+            Descendant::Cid(cidfont_entity) => show_cid_run(
+                ctx,
+                (font_entity, run[0].target.font),
+                (cidfont_entity, cidfont_entity),
+                wmode,
+                &type0_fm,
+                run,
+                &spacing,
+            )?,
+            Descendant::Base(base) => show_base_run(ctx, base, &type0_fm, run, &spacing)?,
         }
     }
-
-    let (dev_x, dev_y) = ctm.transform_point(cur_x, cur_y);
-    ctx.gstate.current_point = Some((dev_x, dev_y));
     Ok(())
 }
 
@@ -4914,16 +4537,13 @@ fn measure_string_width(ctx: &mut Context, bytes: &[u8]) -> Result<(f64, f64), P
         .get(font_entity_id, &DictKey::Name(ctx.name_cache.n_font_type))
         .and_then(|obj| obj.as_i32())
         .unwrap_or(1);
-    if font_type == 2 {
-        return measure_string_width_type2(ctx, font_entity_id, bytes);
-    }
     if is_cidfont(ctx, font_entity_id) {
         let (_, wmode, code) = cshow_cid(ctx)?;
         let cid = code.cid_selector();
         return measure_cid_run(ctx, font_entity_id, wmode, &Matrix::identity(), &[cid]);
     }
-    if font_type == 0 || font_type == 42 {
-        return as_root(ctx, font_type == 0, |ctx| {
+    if font_type == 0 {
+        return as_root(ctx, true, |ctx| {
             measure_string_width_composite(ctx, font_entity_id, bytes)
         });
     }
@@ -4931,66 +4551,21 @@ fn measure_string_width(ctx: &mut Context, bytes: &[u8]) -> Result<(f64, f64), P
         return measure_string_width_type3(ctx, bytes);
     }
 
-    let info = get_font_info(ctx)?;
-    let subrs = get_subrs(ctx, &info);
-    let font_entity_for_cache = info.font_entity;
+    let font = OutlineFont::current(ctx)?;
 
     let mut total_wx = 0.0;
     let mut total_wy = 0.0;
 
     for &byte in bytes {
-        let glyph_name_obj = ctx.arrays.get_element(info.encoding_entity, byte as u32);
-        let glyph_name_id = match glyph_name_obj.value {
-            PsValue::Name(id) => id,
-            _ => continue,
+        let Some(name) = font.encoded(ctx, byte) else {
+            continue;
         };
-
-        // Check glyph cache for width
-        let cached_width = ctx
-            .glyph_caches
-            .get(&font_entity_for_cache)
-            .and_then(|gc| gc.by_name.get(&glyph_name_id))
-            .map(|cg| (cg.width_x, cg.width_y));
-
-        let (width_x, width_y) = if let Some(w) = cached_width {
-            w
-        } else {
-            let cs_key = DictKey::Name(glyph_name_id);
-            let cs_obj = match ctx.dicts.get(info.charstrings_entity, &cs_key) {
-                Some(obj) => obj,
-                None => continue,
-            };
-
-            let (cs_entity, cs_start, cs_len) = match cs_obj.value {
-                PsValue::String { entity, start, len } => (entity, start, len),
-                _ => continue,
-            };
-
-            let cs_bytes = ctx.strings.get(cs_entity, cs_start, cs_len).to_vec();
-
-            // Execute with width_only=false so we cache the full path
-            // (stringwidth often precedes charpath/show on the same glyphs)
-            let result = run_type1_charstring(ctx, &info, &subrs, &cs_bytes)
-                .map_err(|_| PsError::InvalidFont)?;
-
-            let cache = ctx.glyph_caches.entry(font_entity_for_cache).or_default();
-            cache
-                .by_name
-                .entry(glyph_name_id)
-                .or_insert_with(|| CachedGlyph {
-                    segments: Arc::new(result.path.segments),
-                    width_x: result.width_x,
-                    width_y: result.width_y,
-                });
-            (result.width_x, result.width_y)
+        let Some(glyph) = font.glyph(ctx, name, Some(byte))? else {
+            continue;
         };
-
-        let (wx, wy) = if let Some(metrics_wx) = get_metrics_width(ctx, &info, glyph_name_id, byte)
-        {
-            info.font_matrix.transform_delta(metrics_wx, 0.0)
-        } else {
-            info.font_matrix.transform_delta(width_x, width_y)
-        };
+        let (wx, wy) = font
+            .glyph_space
+            .transform_delta(glyph.width.0, glyph.width.1);
         total_wx += wx;
         total_wy += wy;
     }
@@ -5013,16 +4588,13 @@ fn render_charpath(ctx: &mut Context, bytes: &[u8]) -> Result<(), PsError> {
         .get(font_entity_id, &DictKey::Name(ctx.name_cache.n_font_type))
         .and_then(|obj| obj.as_i32())
         .unwrap_or(1);
-    if font_type == 2 {
-        return render_charpath_type2(ctx, font_entity_id, bytes);
-    }
     if is_cidfont(ctx, font_entity_id) {
         let (_, wmode, code) = cshow_cid(ctx)?;
         let cid = code.cid_selector();
         return charpath_cid_run(ctx, font_entity_id, wmode, &Matrix::identity(), &[cid]);
     }
-    if font_type == 0 || font_type == 42 {
-        return as_root(ctx, font_type == 0, |ctx| {
+    if font_type == 0 {
+        return as_root(ctx, true, |ctx| {
             render_charpath_composite(ctx, font_entity_id, bytes)
         });
     }
@@ -5031,9 +4603,7 @@ fn render_charpath(ctx: &mut Context, bytes: &[u8]) -> Result<(), PsError> {
         return render_show_type3(ctx, bytes, 0.0, 0.0, -1, 0.0, 0.0, true);
     }
 
-    let info = get_font_info(ctx)?;
-    let subrs = get_subrs(ctx, &info);
-    let font_entity_for_cache = info.font_entity;
+    let font = OutlineFont::current(ctx)?;
 
     // Inverse-transform device-space current_point to user space
     let (dev_cpx, dev_cpy) = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
@@ -5043,54 +4613,17 @@ fn render_charpath(ctx: &mut Context, bytes: &[u8]) -> Result<(), PsError> {
     let ctm = ctx.gstate.ctm;
 
     for &byte in bytes {
-        let glyph_name_obj = ctx.arrays.get_element(info.encoding_entity, byte as u32);
-        let glyph_name_id = match glyph_name_obj.value {
-            PsValue::Name(id) => id,
-            _ => continue,
+        let Some(name) = font.encoded(ctx, byte) else {
+            continue;
         };
-
-        // Check glyph cache
-        let cached = ctx
-            .glyph_caches
-            .get(&font_entity_for_cache)
-            .and_then(|gc| gc.by_name.get(&glyph_name_id))
-            .cloned();
-
-        let (segments, width_x, width_y) = if let Some(cg) = cached {
-            (cg.segments, cg.width_x, cg.width_y)
-        } else {
-            let cs_key = DictKey::Name(glyph_name_id);
-            let cs_obj = match ctx.dicts.get(info.charstrings_entity, &cs_key) {
-                Some(obj) => obj,
-                None => continue,
-            };
-
-            let (cs_entity, cs_start, cs_len) = match cs_obj.value {
-                PsValue::String { entity, start, len } => (entity, start, len),
-                _ => continue,
-            };
-
-            let cs_bytes = ctx.strings.get(cs_entity, cs_start, cs_len).to_vec();
-
-            let result = run_type1_charstring(ctx, &info, &subrs, &cs_bytes)
-                .map_err(|_| PsError::InvalidFont)?;
-
-            let segments = Arc::new(result.path.segments);
-            let cache = ctx.glyph_caches.entry(font_entity_for_cache).or_default();
-            cache.by_name.insert(
-                glyph_name_id,
-                CachedGlyph {
-                    segments: Arc::clone(&segments),
-                    width_x: result.width_x,
-                    width_y: result.width_y,
-                },
-            );
-            (segments, result.width_x, result.width_y)
+        let Some(glyph) = font.glyph(ctx, name, Some(byte))? else {
+            continue;
         };
+        let segments = glyph.segments;
 
         // Append device-space glyph path to current path
         if !segments.is_empty() {
-            let user_path = transform_segments(&segments, &info.font_matrix, cur_x, cur_y);
+            let user_path = transform_segments(&segments, &font.glyph_space, cur_x, cur_y);
             let device_path = ctm_transform_path(&user_path, &ctm);
             // Per PLRM: consecutive movetos replace the previous one.
             // If the glyph path starts with MoveTo and the current path's last
@@ -5106,7 +4639,9 @@ fn render_charpath(ctx: &mut Context, bytes: &[u8]) -> Result<(), PsError> {
             }
         }
 
-        let (wx, wy) = info.font_matrix.transform_delta(width_x, width_y);
+        let (wx, wy) = font
+            .glyph_space
+            .transform_delta(glyph.width.0, glyph.width.1);
         cur_x += wx;
         cur_y += wy;
     }
@@ -5285,92 +4820,34 @@ fn glyphshow_off_page(
     Ok(end.unwrap_or((0.0, 0.0)))
 }
 
-/// Measure string width for Type 0 (composite) and Type 42 (TrueType) fonts.
+/// Measure string width for Type 0 (composite) fonts.
 fn measure_string_width_composite(
     ctx: &mut Context,
     font_entity_id: EntityId,
     bytes: &[u8],
 ) -> Result<(f64, f64), PsError> {
-    let font_type = ctx
-        .dicts
-        .get(font_entity_id, &DictKey::Name(ctx.name_cache.n_font_type))
-        .and_then(|obj| obj.as_i32())
-        .unwrap_or(1);
-
     let type0_fm = read_font_matrix(ctx, font_entity_id);
 
-    if font_type == 0 {
-        let wmode = ctx
-            .dicts
-            .get(font_entity_id, &DictKey::Name(ctx.name_cache.n_wmode))
-            .and_then(|o| o.as_i32())
-            .unwrap_or(0);
-        // Each run of codes measured by its own descendant.
-        let codes = type0_codes(ctx, font_entity_id, bytes)?;
-        let (mut total_wx, mut total_wy) = (0.0, 0.0);
-        for run in codes.chunk_by(|a, b| a.target.font == b.target.font) {
-            let (wx, wy) = match descendant(ctx, font_entity_id, run[0].target.font)? {
-                Descendant::Cid(cidfont_entity) => {
-                    let cids: Vec<i32> = run.iter().map(ShownCode::cid_selector).collect();
-                    measure_cid_run(ctx, cidfont_entity, wmode, &type0_fm, &cids)?
-                }
-                Descendant::Base(base) => measure_base_run(ctx, base, &type0_fm, run)?,
-            };
-            total_wx += wx;
-            total_wy += wy;
-        }
-        Ok((total_wx, total_wy))
-    } else {
-        // Type 42: simple TrueType font
-        let font_data = concatenate_sfnts_array(ctx, font_entity_id);
-        let upm = font_data
-            .as_ref()
-            .map(|fd| truetype::get_units_per_em(fd) as f64)
-            .unwrap_or(1000.0);
-        let em_scale = Matrix::scale(1.0 / upm, 1.0 / upm);
-        let combined_fm = type0_fm.multiply(&em_scale);
-
-        let cs_entity = ctx
-            .dicts
-            .get(
-                font_entity_id,
-                &DictKey::Name(ctx.name_cache.n_char_strings),
-            )
-            .and_then(|obj| match obj.value {
-                PsValue::Dict(e) => Some(e),
-                _ => None,
-            });
-        let enc_entity = ctx
-            .dicts
-            .get(font_entity_id, &DictKey::Name(ctx.name_cache.n_encoding))
-            .and_then(|obj| match obj.value {
-                PsValue::Array { entity, .. } => Some(entity),
-                _ => None,
-            });
-
-        let mut total_wx = 0.0;
-        let mut total_wy = 0.0;
-
-        for &byte in bytes {
-            if let (Some(enc_ent), Some(cs_ent), Some(fd)) = (enc_entity, cs_entity, &font_data) {
-                let glyph_name_obj = ctx.arrays.get_element(enc_ent, byte as u32);
-                if let PsValue::Name(glyph_name_id) = glyph_name_obj.value
-                    && let Some(gid_obj) = ctx.dicts.get(cs_ent, &DictKey::Name(glyph_name_id))
-                {
-                    let gid = gid_obj.as_i32().unwrap_or(0) as u16;
-                    let advance = truetype::get_advance_width(fd, gid).unwrap_or(500);
-                    let (wx, wy) = combined_fm.transform_delta(advance as f64, 0.0);
-                    total_wx += wx;
-                    total_wy += wy;
-                    continue;
-                }
+    let wmode = ctx
+        .dicts
+        .get(font_entity_id, &DictKey::Name(ctx.name_cache.n_wmode))
+        .and_then(|o| o.as_i32())
+        .unwrap_or(0);
+    // Each run of codes measured by its own descendant.
+    let codes = type0_codes(ctx, font_entity_id, bytes)?;
+    let (mut total_wx, mut total_wy) = (0.0, 0.0);
+    for run in codes.chunk_by(|a, b| a.target.font == b.target.font) {
+        let (wx, wy) = match descendant(ctx, font_entity_id, run[0].target.font)? {
+            Descendant::Cid(cidfont_entity) => {
+                let cids: Vec<i32> = run.iter().map(ShownCode::cid_selector).collect();
+                measure_cid_run(ctx, cidfont_entity, wmode, &type0_fm, &cids)?
             }
-            // Fallback
-            let (wx, _) = combined_fm.transform_delta(500.0, 0.0);
-            total_wx += wx;
-        }
-        Ok((total_wx, total_wy))
+            Descendant::Base(base) => measure_base_run(ctx, base, &type0_fm, run)?,
+        };
+        total_wx += wx;
+        total_wy += wy;
     }
+    Ok((total_wx, total_wy))
 }
 
 /// Append the outlines of CIDs `cids` in CIDFont `cidfont_entity`, a
@@ -5512,113 +4989,39 @@ fn charpath_base_run(
     Ok(())
 }
 
-/// Render charpath for Type 0 (composite) and Type 42 (TrueType) fonts.
+/// Render charpath for Type 0 (composite) fonts.
 fn render_charpath_composite(
     ctx: &mut Context,
     font_entity_id: EntityId,
     bytes: &[u8],
 ) -> Result<(), PsError> {
-    let font_type = ctx
-        .dicts
-        .get(font_entity_id, &DictKey::Name(ctx.name_cache.n_font_type))
-        .and_then(|obj| obj.as_i32())
-        .unwrap_or(1);
-
     let type0_fm = read_font_matrix(ctx, font_entity_id);
 
-    let (dev_cpx, dev_cpy) = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
-    let ictm = ctx.gstate.ctm.invert().ok_or(PsError::UndefinedResult)?;
-    let (mut cur_x, mut cur_y) = ictm.transform_point(dev_cpx, dev_cpy);
-    let ctm = ctx.gstate.ctm;
+    // Each descendant's run moves the current point, from a point that must
+    // exist and under a CTM that must be invertible, as for any show.
+    ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
+    ctx.gstate.ctm.invert().ok_or(PsError::UndefinedResult)?;
 
-    if font_type == 0 {
-        let wmode = font_wmode(ctx, font_entity_id);
-        // Inside a `cshow` procedure the character has already been mapped,
-        // and the one-byte string the procedure hands back names the code,
-        // not the CID. Take the CID that was selected for it, exactly as the
-        // painting path does — `pdftops` builds its text clip path this way.
-        if let Some(cid) = ctx.cshow_pending_cid.take() {
-            let cidfont_entity = first_descendant(ctx, font_entity_id)?;
-            return charpath_cid_run(ctx, cidfont_entity, wmode, &type0_fm, &[cid]);
-        }
-        // Each run of codes by its own descendant.
-        let codes = type0_codes(ctx, font_entity_id, bytes)?;
-        for run in codes.chunk_by(|a, b| a.target.font == b.target.font) {
-            match descendant(ctx, font_entity_id, run[0].target.font)? {
-                Descendant::Cid(cidfont_entity) => {
-                    let cids: Vec<i32> = run.iter().map(ShownCode::cid_selector).collect();
-                    charpath_cid_run(ctx, cidfont_entity, wmode, &type0_fm, &cids)?;
-                }
-                Descendant::Base(base) => charpath_base_run(ctx, base, &type0_fm, run)?,
+    let wmode = font_wmode(ctx, font_entity_id);
+    // Inside a `cshow` procedure the character has already been mapped,
+    // and the one-byte string the procedure hands back names the code,
+    // not the CID. Take the CID that was selected for it, exactly as the
+    // painting path does — `pdftops` builds its text clip path this way.
+    if let Some(cid) = ctx.cshow_pending_cid.take() {
+        let cidfont_entity = first_descendant(ctx, font_entity_id)?;
+        return charpath_cid_run(ctx, cidfont_entity, wmode, &type0_fm, &[cid]);
+    }
+    // Each run of codes by its own descendant.
+    let codes = type0_codes(ctx, font_entity_id, bytes)?;
+    for run in codes.chunk_by(|a, b| a.target.font == b.target.font) {
+        match descendant(ctx, font_entity_id, run[0].target.font)? {
+            Descendant::Cid(cidfont_entity) => {
+                let cids: Vec<i32> = run.iter().map(ShownCode::cid_selector).collect();
+                charpath_cid_run(ctx, cidfont_entity, wmode, &type0_fm, &cids)?;
             }
-        }
-        return Ok(());
-    } else {
-        // Type 42: simple TrueType font charpath
-        let font_data = concatenate_sfnts_array(ctx, font_entity_id);
-        let upm = font_data
-            .as_ref()
-            .map(|fd| truetype::get_units_per_em(fd) as f64)
-            .unwrap_or(1000.0);
-        let em_scale = Matrix::scale(1.0 / upm, 1.0 / upm);
-        let combined_fm = type0_fm.multiply(&em_scale);
-
-        let cs_entity = ctx
-            .dicts
-            .get(
-                font_entity_id,
-                &DictKey::Name(ctx.name_cache.n_char_strings),
-            )
-            .and_then(|obj| match obj.value {
-                PsValue::Dict(e) => Some(e),
-                _ => None,
-            });
-        let enc_entity = ctx
-            .dicts
-            .get(font_entity_id, &DictKey::Name(ctx.name_cache.n_encoding))
-            .and_then(|obj| match obj.value {
-                PsValue::Array { entity, .. } => Some(entity),
-                _ => None,
-            });
-
-        for &byte in bytes {
-            if let (Some(enc_ent), Some(cs_ent), Some(fd)) = (enc_entity, cs_entity, &font_data) {
-                let glyph_name_obj = ctx.arrays.get_element(enc_ent, byte as u32);
-                if let PsValue::Name(glyph_name_id) = glyph_name_obj.value
-                    && let Some(gid_obj) = ctx.dicts.get(cs_ent, &DictKey::Name(glyph_name_id))
-                {
-                    let gid = gid_obj.as_i32().unwrap_or(0) as u16;
-                    if let Some(glyf_bytes) = truetype::get_glyf_data(fd, gid)
-                        && glyf_bytes.len() >= 10
-                    {
-                        let glyf_path = {
-                            let fd_ref = Some(fd.as_slice());
-                            let resolver = |gid: u16| -> Option<Vec<u8>> {
-                                fd_ref.and_then(|fd| truetype::get_glyf_data(fd, gid))
-                            };
-                            truetype::parse_glyf_to_path(&glyf_bytes, &resolver)
-                        };
-                        if !glyf_path.is_empty() {
-                            let user_path = transform_path(&glyf_path, &combined_fm, cur_x, cur_y);
-                            let device_path = ctm_transform_path(&user_path, &ctm);
-                            append_path_to_current(&mut ctx.gstate.path, device_path);
-                        }
-                    }
-                    let advance = truetype::get_advance_width(fd, gid).unwrap_or(500);
-                    let (wx, wy) = combined_fm.transform_delta(advance as f64, 0.0);
-                    cur_x += wx;
-                    cur_y += wy;
-                    continue;
-                }
-            }
-            // Fallback
-            let (wx, _) = combined_fm.transform_delta(500.0, 0.0);
-            cur_x += wx;
+            Descendant::Base(base) => charpath_base_run(ctx, base, &type0_fm, run)?,
         }
     }
-
-    let (dev_x, dev_y) = ctm.transform_point(cur_x, cur_y);
-    ctx.gstate.current_point = Some((dev_x, dev_y));
     Ok(())
 }
 
@@ -5708,11 +5111,8 @@ fn render_show_displaced(
             (displacements, 0, &mode),
         );
     }
-    if font_type == 2 {
-        return render_show_displaced_type2(ctx, font_entity_check, bytes, displacements, mode);
-    }
-    if font_type == 0 || font_type == 42 {
-        return as_root(ctx, font_type == 0, |ctx| {
+    if font_type == 0 {
+        return as_root(ctx, true, |ctx| {
             render_show_displaced_composite(ctx, font_entity_check, bytes, displacements, mode)
         });
     }
@@ -5720,17 +5120,14 @@ fn render_show_displaced(
         return render_show_displaced_type3(ctx, bytes, displacements, mode);
     }
 
-    let info = get_font_info(ctx)?;
-    let subrs = get_subrs(ctx, &info);
-    let font_entity_for_cache = info.font_entity;
+    let font = OutlineFont::current(ctx)?;
 
     let (dev_cpx, dev_cpy) = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
     let ictm = ctx.gstate.ctm.invert().ok_or(PsError::UndefinedResult)?;
     let (mut cur_x, mut cur_y) = ictm.transform_point(dev_cpx, dev_cpy);
 
     let ctm = ctx.gstate.ctm;
-    let (paint_type, stroke_width_dev) =
-        get_paint_info(ctx, info.font_entity, &info.font_matrix, &ctm);
+    let (paint_type, stroke_width_dev) = get_paint_info(ctx, font.entity, &font.glyph_space, &ctm);
 
     for (i, &byte) in bytes.iter().enumerate() {
         // Emit per-character Text element for PDF (exact device-space position)
@@ -5743,86 +5140,40 @@ fn render_show_displaced(
             Some((dev_x, dev_y)),
         );
 
-        // Look up glyph name from encoding
-        let glyph_name_obj = ctx.arrays.get_element(info.encoding_entity, byte as u32);
-        let glyph_name_id = match glyph_name_obj.value {
-            PsValue::Name(id) => id,
-            _ => {
-                advance_by_displacement(&mut cur_x, &mut cur_y, displacements, i, &mode);
-                continue;
-            }
+        // A glyph whose charstring fails to run is left out, here alone of
+        // the show operators, as it always has been.
+        let glyph = match font.encoded(ctx, byte) {
+            Some(name) => font
+                .glyph(ctx, name, Some(byte))
+                .unwrap_or(None)
+                .map(|g| (name, g)),
+            None => None,
         };
-
-        // Render glyph (check cache first), keeping its width.
-        let mut width = None;
-        {
-            let cached = ctx
-                .glyph_caches
-                .get(&font_entity_for_cache)
-                .and_then(|gc| gc.by_name.get(&glyph_name_id))
-                .cloned();
-
-            if let Some(cg) = cached {
-                width = Some((cg.width_x, cg.width_y));
-                if !cg.segments.is_empty() {
-                    let user_path =
-                        transform_segments(&cg.segments, &info.font_matrix, cur_x, cur_y);
-                    let device_path = ctm_transform_path(&user_path, &ctm);
-                    push_glyph_element(ctx, device_path, paint_type, stroke_width_dev);
-                }
-            } else {
-                let cs_key = DictKey::Name(glyph_name_id);
-                if let Some(cs_obj) = ctx.dicts.get(info.charstrings_entity, &cs_key)
-                    && let PsValue::String {
-                        entity: cs_entity,
-                        start: cs_start,
-                        len: cs_len,
-                    } = cs_obj.value
-                {
-                    let cs_bytes = ctx.strings.get(cs_entity, cs_start, cs_len).to_vec();
-                    if let Ok(result) = run_type1_charstring(ctx, &info, &subrs, &cs_bytes) {
-                        width = Some((result.width_x, result.width_y));
-                        let segments = Arc::new(result.path.segments);
-                        if !segments.is_empty() {
-                            let user_path =
-                                transform_segments(&segments, &info.font_matrix, cur_x, cur_y);
-                            let device_path = ctm_transform_path(&user_path, &ctm);
-                            push_glyph_element(ctx, device_path, paint_type, stroke_width_dev);
-                        }
-                        let cache = ctx.glyph_caches.entry(font_entity_for_cache).or_default();
-                        cache.by_name.insert(
-                            glyph_name_id,
-                            CachedGlyph {
-                                segments,
-                                width_x: result.width_x,
-                                width_y: result.width_y,
-                            },
-                        );
-                    }
-                }
+        if let Some((name, glyph)) = glyph {
+            if !glyph.segments.is_empty() {
+                let user_path =
+                    transform_segments(&glyph.segments, &font.glyph_space, cur_x, cur_y);
+                let device_path = ctm_transform_path(&user_path, &ctm);
+                push_glyph_element(ctx, device_path, paint_type, stroke_width_dev);
             }
-        }
-
-        if let Some((width_x, width_y)) = width
-            && ctx.text_capture.is_some()
-        {
-            let width = match get_metrics_width(ctx, &info, glyph_name_id, byte) {
-                Some(metrics_wx) => info.font_matrix.transform_delta(metrics_wx, 0.0),
-                None => info.font_matrix.transform_delta(width_x, width_y),
-            };
-            text_record::record_glyph(
-                ctx,
-                text_record::Glyph {
-                    font: info.font_entity,
-                    glyph_space: info.font_matrix,
-                    metrics: text_record::GlyphMetrics::FontBBox,
-                    code: byte as u32,
-                    text: text_record::GlyphText::Name(glyph_name_id),
-                    origin: (cur_x, cur_y),
-                    width,
-                    vertical: false,
-                },
-            );
+            if ctx.text_capture.is_some() {
+                let width = font
+                    .glyph_space
+                    .transform_delta(glyph.width.0, glyph.width.1);
+                text_record::record_glyph(
+                    ctx,
+                    text_record::Glyph {
+                        font: font.entity,
+                        glyph_space: font.glyph_space,
+                        metrics: font.text_metrics(),
+                        code: byte as u32,
+                        text: text_record::GlyphText::Name(name),
+                        origin: (cur_x, cur_y),
+                        width,
+                        vertical: false,
+                    },
+                );
+            }
         }
 
         // Advance by custom displacement (overrides glyph width)
@@ -5834,123 +5185,7 @@ fn render_show_displaced(
     Ok(())
 }
 
-/// Like `render_show_displaced`, but for Type 2 (CFF) fonts.
-fn render_show_displaced_type2(
-    ctx: &mut Context,
-    font_entity: EntityId,
-    bytes: &[u8],
-    displacements: &[f64],
-    mode: DisplacementMode,
-) -> Result<(), PsError> {
-    let info = get_type2_info(ctx, font_entity)?;
-
-    let (dev_cpx, dev_cpy) = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
-    let ictm = ctx.gstate.ctm.invert().ok_or(PsError::UndefinedResult)?;
-    let (mut cur_x, mut cur_y) = ictm.transform_point(dev_cpx, dev_cpy);
-    let ctm = ctx.gstate.ctm;
-    let (paint_type, stroke_width_dev) = get_paint_info(ctx, font_entity, &info.font_matrix, &ctm);
-
-    for (i, &byte) in bytes.iter().enumerate() {
-        let glyph_name_obj = ctx.arrays.get_element(info.encoding_entity, byte as u32);
-        let glyph_name_id = match glyph_name_obj.value {
-            PsValue::Name(id) => id,
-            _ => {
-                advance_by_displacement(&mut cur_x, &mut cur_y, displacements, i, &mode);
-                continue;
-            }
-        };
-
-        // Render glyph (check cache first), keeping its width.
-        let mut width = None;
-        {
-            let cached = ctx
-                .glyph_caches
-                .get(&font_entity)
-                .and_then(|gc| gc.by_name.get(&glyph_name_id))
-                .cloned();
-
-            if let Some(cg) = cached {
-                width = Some((cg.width_x, cg.width_y));
-                if !cg.segments.is_empty() {
-                    let user_path =
-                        transform_segments(&cg.segments, &info.font_matrix, cur_x, cur_y);
-                    let device_path = ctm_transform_path(&user_path, &ctm);
-                    push_glyph_element(ctx, device_path, paint_type, stroke_width_dev);
-                }
-            } else {
-                let cs_key = DictKey::Name(glyph_name_id);
-                if let Some(cs_obj) = ctx.dicts.get(info.charstrings_entity, &cs_key)
-                    && let PsValue::String {
-                        entity: cs_entity,
-                        start: cs_start,
-                        len: cs_len,
-                    } = cs_obj.value
-                {
-                    let cs_bytes = ctx.strings.get(cs_entity, cs_start, cs_len).to_vec();
-                    if let Ok(result) = type2_charstring::execute_type2_charstring(
-                        &cs_bytes,
-                        &info.local_subrs,
-                        &info.global_subrs,
-                        info.default_width_x,
-                        info.nominal_width_x,
-                        false,
-                    ) {
-                        width = Some((result.width_x, result.width_y));
-                        let segments = Arc::new(result.path.segments);
-                        if !segments.is_empty() {
-                            let user_path =
-                                transform_segments(&segments, &info.font_matrix, cur_x, cur_y);
-                            let device_path = ctm_transform_path(&user_path, &ctm);
-                            push_glyph_element(ctx, device_path, paint_type, stroke_width_dev);
-                        }
-                        let cache = ctx.glyph_caches.entry(font_entity).or_default();
-                        cache.by_name.insert(
-                            glyph_name_id,
-                            CachedGlyph {
-                                segments,
-                                width_x: result.width_x,
-                                width_y: result.width_y,
-                            },
-                        );
-                    }
-                }
-            }
-        }
-
-        if let Some((width_x, width_y)) = width
-            && ctx.text_capture.is_some()
-        {
-            let metrics_width = info
-                .metrics_entity
-                .and_then(|m| get_metrics_width_type2(ctx, m, glyph_name_id, byte));
-            let width = match metrics_width {
-                Some(mw) => info.font_matrix.transform_delta(mw, 0.0),
-                None => info.font_matrix.transform_delta(width_x, width_y),
-            };
-            text_record::record_glyph(
-                ctx,
-                text_record::Glyph {
-                    font: font_entity,
-                    glyph_space: info.font_matrix,
-                    metrics: text_record::GlyphMetrics::FontBBox,
-                    code: byte as u32,
-                    text: text_record::GlyphText::Name(glyph_name_id),
-                    origin: (cur_x, cur_y),
-                    width,
-                    vertical: false,
-                },
-            );
-        }
-
-        advance_by_displacement(&mut cur_x, &mut cur_y, displacements, i, &mode);
-    }
-
-    let (dev_x, dev_y) = ctm.transform_point(cur_x, cur_y);
-    ctx.gstate.current_point = Some((dev_x, dev_y));
-    Ok(())
-}
-
-/// Like `render_show_displaced`, but for Type 0 (composite) and Type 42 (TrueType) fonts.
+/// Like `render_show_displaced`, but for Type 0 (composite) fonts.
 fn render_show_displaced_composite(
     ctx: &mut Context,
     font_entity: EntityId,
@@ -5958,193 +5193,59 @@ fn render_show_displaced_composite(
     displacements: &[f64],
     mode: DisplacementMode,
 ) -> Result<(), PsError> {
-    let font_type = ctx
-        .dicts
-        .get(font_entity, &DictKey::Name(ctx.name_cache.n_font_type))
-        .and_then(|obj| obj.as_i32())
-        .unwrap_or(1);
-
     let type0_fm = read_font_matrix(ctx, font_entity);
 
     let (dev_cpx, dev_cpy) = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
     let ictm = ctx.gstate.ctm.invert().ok_or(PsError::UndefinedResult)?;
-    let (mut cur_x, mut cur_y) = ictm.transform_point(dev_cpx, dev_cpy);
+    let (cur_x, cur_y) = ictm.transform_point(dev_cpx, dev_cpy);
     let ctm = ctx.gstate.ctm;
 
-    if font_type == 0 {
-        // Each run of codes by its own descendant.
-        ctx.gstate.current_point = Some(ctm.transform_point(cur_x, cur_y));
-        let codes = type0_codes(ctx, font_entity, bytes)?;
-        let wmode = font_wmode(ctx, font_entity);
-        let mut first = 0;
-        for run in codes.chunk_by(|a, b| a.target.font == b.target.font) {
-            match descendant(ctx, font_entity, run[0].target.font)? {
-                Descendant::Cid(cidfont_entity) => show_cid_run_displaced(
-                    ctx,
-                    (font_entity, run[0].target.font),
-                    (cidfont_entity, cidfont_entity),
-                    wmode,
-                    &type0_fm,
-                    run,
-                    (displacements, first, &mode),
-                )?,
-                Descendant::Base(base) => {
-                    let PsValue::Dict(base_entity) = base.value else {
-                        return Err(PsError::InvalidFont);
-                    };
-                    for (k, c) in run.iter().enumerate() {
-                        // Drawn as the base font draws it, then placed by
-                        // its displacement, which is user space.
-                        let start = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
-                        let glyph = base_glyph(ctx, base_entity, c);
-                        with_composite_codes(ctx, std::slice::from_ref(c), |ctx| {
-                            in_descendant(ctx, base, &type0_fm, |ctx| match glyph {
-                                BaseGlyph::Code(code) => {
-                                    render_show(ctx, &[code], 0.0, 0.0, -1, 0.0, 0.0)
-                                }
-                                BaseGlyph::Name(name) => render_glyphshow(ctx, base_entity, name),
-                                BaseGlyph::Cid { code, cid } => {
-                                    with_pending_cid(ctx, cid, c.code, |ctx| {
-                                        render_show(ctx, &[code], 0.0, 0.0, -1, 0.0, 0.0)
-                                    })
-                                }
-                            })
-                        })?;
-                        let (mut x, mut y) = ictm.transform_point(start.0, start.1);
-                        advance_by_displacement(&mut x, &mut y, displacements, first + k, &mode);
-                        ctx.gstate.current_point = Some(ctm.transform_point(x, y));
-                    }
-                }
-            }
-            first += run.len();
-        }
-        return Ok(());
-    } else {
-        // Type 42: simple TrueType font
-        let font_data = concatenate_sfnts_array(ctx, font_entity);
-        let upm = font_data
-            .as_ref()
-            .map(|fd| truetype::get_units_per_em(fd) as f64)
-            .unwrap_or(1000.0);
-        let em_scale = Matrix::scale(1.0 / upm, 1.0 / upm);
-        let combined_fm = type0_fm.multiply(&em_scale);
-        let (paint_type, stroke_width_dev) = get_paint_info(ctx, font_entity, &combined_fm, &ctm);
-
-        // Get GlyphDirectory dict (PScript5.dll stores per-glyph data here
-        // instead of in the sfnts glyf table)
-        let gd_name = ctx.names.intern(b"GlyphDirectory");
-        let glyph_dir_entity = ctx
-            .dicts
-            .get(font_entity, &DictKey::Name(gd_name))
-            .and_then(|obj| match obj.value {
-                PsValue::Dict(e) => Some(e),
-                _ => None,
-            });
-
-        let cs_entity = ctx
-            .dicts
-            .get(font_entity, &DictKey::Name(ctx.name_cache.n_char_strings))
-            .and_then(|obj| match obj.value {
-                PsValue::Dict(e) => Some(e),
-                _ => None,
-            });
-        let enc_entity = ctx
-            .dicts
-            .get(font_entity, &DictKey::Name(ctx.name_cache.n_encoding))
-            .and_then(|obj| match obj.value {
-                PsValue::Array { entity, .. } => Some(entity),
-                _ => None,
-            });
-
-        for (i, &byte) in bytes.iter().enumerate() {
-            // Emit per-character Text element with device-space position
-            let (dev_x, dev_y) = ctm.transform_point(cur_x, cur_y);
-            emit_text_element(
+    // Each run of codes by its own descendant.
+    ctx.gstate.current_point = Some(ctm.transform_point(cur_x, cur_y));
+    let codes = type0_codes(ctx, font_entity, bytes)?;
+    let wmode = font_wmode(ctx, font_entity);
+    let mut first = 0;
+    for run in codes.chunk_by(|a, b| a.target.font == b.target.font) {
+        match descendant(ctx, font_entity, run[0].target.font)? {
+            Descendant::Cid(cidfont_entity) => show_cid_run_displaced(
                 ctx,
-                vec![byte],
-                font_entity,
-                font_type,
-                Some((dev_x, dev_y)),
-            );
-
-            if let (Some(enc_ent), Some(cs_ent)) = (enc_entity, cs_entity) {
-                let glyph_name_obj = ctx.arrays.get_element(enc_ent, byte as u32);
-                if let PsValue::Name(glyph_name_id) = glyph_name_obj.value
-                    && let Some(gid_obj) = ctx.dicts.get(cs_ent, &DictKey::Name(glyph_name_id))
-                {
-                    let gid = gid_obj.as_i32().unwrap_or(0) as u16;
-
-                    if ctx.text_capture.is_some() {
-                        let w0 = font_data
-                            .as_ref()
-                            .and_then(|fd| truetype::get_advance_width(fd, gid))
-                            .unwrap_or(500);
-                        text_record::record_glyph(
-                            ctx,
-                            text_record::Glyph {
-                                font: font_entity,
-                                glyph_space: combined_fm,
-                                metrics: text_record::truetype_metrics(font_data.as_deref()),
-                                code: byte as u32,
-                                text: text_record::GlyphText::Name(glyph_name_id),
-                                origin: (cur_x, cur_y),
-                                width: combined_fm.transform_delta(w0 as f64, 0.0),
-                                vertical: false,
-                            },
-                        );
-                    }
-
-                    // Get glyf data: try GlyphDirectory first, then sfnts
-                    let glyf_bytes = if let Some(gd_entity) = glyph_dir_entity {
-                        ctx.dicts
-                            .get(gd_entity, &DictKey::Int(gid as i64))
-                            .and_then(|obj| match obj.value {
-                                PsValue::String { entity, start, len } => {
-                                    Some(ctx.strings.get(entity, start, len).to_vec())
-                                }
-                                _ => None,
-                            })
-                    } else {
-                        font_data
-                            .as_ref()
-                            .and_then(|fd| truetype::get_glyf_data(fd, gid))
-                    };
-
-                    if let Some(ref glyf_bytes) = glyf_bytes
-                        && glyf_bytes.len() >= 10
-                    {
-                        let glyf_path = {
-                            let dicts = &ctx.dicts;
-                            let strings = &ctx.strings;
-                            let gd = glyph_dir_entity;
-                            let fd_ref = font_data.as_deref();
-                            let resolver = |gid: u16| -> Option<Vec<u8>> {
-                                if let Some(gd_entity) = gd {
-                                    let key = DictKey::Int(gid as i64);
-                                    if let Some(obj) = dicts.get(gd_entity, &key)
-                                        && let PsValue::String { entity, start, len } = obj.value
-                                    {
-                                        return Some(strings.get(entity, start, len).to_vec());
-                                    }
-                                }
-                                fd_ref.and_then(|fd| truetype::get_glyf_data(fd, gid))
-                            };
-                            truetype::parse_glyf_to_path(glyf_bytes, &resolver)
-                        };
-                        if !glyf_path.is_empty() {
-                            let user_path = transform_path(&glyf_path, &combined_fm, cur_x, cur_y);
-                            let device_path = ctm_transform_path(&user_path, &ctm);
-                            push_glyph_element(ctx, device_path, paint_type, stroke_width_dev);
-                        }
-                    }
+                (font_entity, run[0].target.font),
+                (cidfont_entity, cidfont_entity),
+                wmode,
+                &type0_fm,
+                run,
+                (displacements, first, &mode),
+            )?,
+            Descendant::Base(base) => {
+                let PsValue::Dict(base_entity) = base.value else {
+                    return Err(PsError::InvalidFont);
+                };
+                for (k, c) in run.iter().enumerate() {
+                    // Drawn as the base font draws it, then placed by
+                    // its displacement, which is user space.
+                    let start = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
+                    let glyph = base_glyph(ctx, base_entity, c);
+                    with_composite_codes(ctx, std::slice::from_ref(c), |ctx| {
+                        in_descendant(ctx, base, &type0_fm, |ctx| match glyph {
+                            BaseGlyph::Code(code) => {
+                                render_show(ctx, &[code], 0.0, 0.0, -1, 0.0, 0.0)
+                            }
+                            BaseGlyph::Name(name) => render_glyphshow(ctx, base_entity, name),
+                            BaseGlyph::Cid { code, cid } => {
+                                with_pending_cid(ctx, cid, c.code, |ctx| {
+                                    render_show(ctx, &[code], 0.0, 0.0, -1, 0.0, 0.0)
+                                })
+                            }
+                        })
+                    })?;
+                    let (mut x, mut y) = ictm.transform_point(start.0, start.1);
+                    advance_by_displacement(&mut x, &mut y, displacements, first + k, &mode);
+                    ctx.gstate.current_point = Some(ctm.transform_point(x, y));
                 }
             }
-            advance_by_displacement(&mut cur_x, &mut cur_y, displacements, i, &mode);
         }
+        first += run.len();
     }
-
-    let (dev_x, dev_y) = ctm.transform_point(cur_x, cur_y);
-    ctx.gstate.current_point = Some((dev_x, dev_y));
     Ok(())
 }
 
@@ -6676,12 +5777,6 @@ fn ctm_transform_segments(segments: &[PathSegment], ctm: &Matrix) -> PsPath {
         }
     }
     result
-}
-
-/// Transform a path from glyph space to user space.
-/// Applies the font matrix and translates by the current point.
-fn transform_path(path: &PsPath, font_matrix: &Matrix, origin_x: f64, origin_y: f64) -> PsPath {
-    transform_segments(&path.segments, font_matrix, origin_x, origin_y)
 }
 
 /// Transform path segments from glyph space to user space.

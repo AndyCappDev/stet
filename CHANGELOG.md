@@ -28,6 +28,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`glyphshow` by name on TrueType fonts, and `.notdef` for a missing
+  glyph.** `glyphshow` raised `invalidfont` for every Type 42 font, whose
+  `CharStrings` hold glyph indices rather than charstrings, and
+  `undefined` for a name the font has no glyph for, where the PLRM has it
+  show `.notdef`. Every show operator, `stringwidth` and `charpath` now
+  do the same for a code whose `Encoding` name the font lacks: they drew
+  nothing there and did not advance. `glyphshow` now applies a font's
+  `Metrics`, as `show` does, and a Type 42 font's `stringwidth` and
+  `charpath` read a `GlyphDirectory` (PScript5's way of embedding
+  TrueType), as its `show` did; they measured and outlined the glyph in
+  the `sfnts` data instead.
 - **CID-keyed fonts whose glyphs are built by procedure.** A Type 1
   CIDFont, the CID-keyed counterpart of a Type 3 font, builds each glyph
   with its `BuildGlyph` procedure, given the CID (PLRM 5.11.3); stet
