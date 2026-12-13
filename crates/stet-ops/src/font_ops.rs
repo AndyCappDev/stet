@@ -614,9 +614,10 @@ pub(crate) fn copy_font_with_matrix(
     let fm_elems = ctx.arrays.get(fm_entity, fm_start, fm_len);
     let old_fm = read_matrix_from_array(fm_elems)?;
 
-    // Compose: new_fm = transform * old_fm (in PostScript row-vector convention)
-    // In our column-vector multiply: old_fm.multiply(transform) = transform × old_fm (row-vector)
-    let new_fm = old_fm.multiply(transform);
+    // Glyph space maps through the font's own matrix first, then `transform`
+    // (PLRM `makefont`): FontMatrix × transform in PostScript's row-vector
+    // notation, the other way round in `multiply`'s column-vector one.
+    let new_fm = transform.multiply(&old_fm);
 
     // Create a shallow copy of the font dict
     // We copy all entries from the original dict to a new dict

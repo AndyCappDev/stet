@@ -28,6 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`makefont` applies its matrix after the font's own.** It applied it
+  before, so a translation all but vanished — `[10 0 0 10 3 5] makefont`
+  moved the glyphs by 0.003 and 0.005 points, not 3 and 5 — and a font
+  whose matrix slants, turns or stretches its glyphs came out the wrong
+  shape under a second matrix that does. `selectfont` with a matrix did
+  the same, and `scalefont` did not scale an earlier translation.
 - **A Type 0 CIDFont without subroutines draws when it says so with
   zeros.** `/SubrCount 0` with `/SDBytes 0` raised `invalidfont`.
 - **`glyphshow` by name on TrueType fonts, and `.notdef` for a missing
