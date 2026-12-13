@@ -5,10 +5,12 @@
 //! Font dictionary operators: definefont, undefinefont, findfont,
 //! scalefont, makefont, setfont, currentfont.
 
+use crate::char_mapping::{MAX_TYPE0_DEPTH, check_nesting, complete_type0, is_type0};
+use rustc_hash::FxHashMap;
 use stet_core::context::Context;
 use stet_core::dict::DictKey;
 use stet_core::error::PsError;
-use stet_core::object::{ObjFlags, PsObject, PsValue};
+use stet_core::object::{EntityId, ObjFlags, PsObject, PsValue};
 use stet_fonts::geometry::Matrix;
 
 /// `definefont`: key font → font
@@ -30,6 +32,7 @@ pub fn op_definefont(ctx: &mut Context) -> Result<(), PsError> {
 
     // Key can be any valid dict key type (PLRM allows any)
     let dict_key = ctx.make_dict_key(&key_obj)?;
+    complete_type0(ctx, font_entity)?;
 
     ctx.o_stack.pop()?;
     ctx.o_stack.pop()?;
@@ -364,6 +367,7 @@ pub fn op_composefont(ctx: &mut Context) -> Result<(), PsError> {
             _ => return Err(PsError::TypeCheck),
         }
     }
+    check_nesting(ctx, Some(9), &resolved_fonts)?;
     apply_usematrix(ctx, &cmap_dict, &mut resolved_fonts)?;
 
     ctx.o_stack.pop()?; // array
@@ -631,62 +635,178 @@ fn read_matrix_from_array(elems: &[PsObject]) -> Result<Matrix, PsError> {
     ))
 }
 
-/// Copy a font dictionary and compose a transformation matrix with its FontMatrix.
+/// Give Type 0 font `font`, whose `FDepVector` holds `fdep`, a new
+/// `FDepVector` in which each Type 0 font is the one `makefont` makes of it
+/// with the font's `FontMatrix`, unless that is the identity or there is no
+/// Type 0 font in it (PLRM 5.10.3, `definefont`).
+pub(crate) fn apply_type0_matrix(
+    ctx: &mut Context,
+    font: EntityId,
+    fdep: &[PsObject],
+) -> Result<(), PsError> {
+    let matrix = ctx
+        .dicts
+        .get(font, &DictKey::Name(ctx.name_cache.n_font_matrix))
+        .map(|obj| read_matrix_operand(ctx, &obj));
+    // A font with no matrix, or with something else for one, is refused by
+    // the `Font` category.
+    let Some(Ok(matrix)) = matrix else {
+        return Ok(());
+    };
+    if matrix.to_array() == Matrix::identity().to_array() {
+        return Ok(());
+    }
+    let mut copies = FontCopies::new(matrix, font.is_global());
+    if let Some(made) = copies.descendants(ctx, fdep, 2)? {
+        let key = DictKey::Name(ctx.names.intern(b"FDepVector"));
+        ctx.dict_put_cow(font, key, made);
+    }
+    Ok(())
+}
+
+/// Copy a font dictionary and compose a transformation matrix with its FontMatrix,
+/// and with those of the Type 0 fonts below it ([`FontCopies::descendants`]).
 /// Removes /FID from the copy (per PLRM).
 pub(crate) fn copy_font_with_matrix(
     ctx: &mut Context,
-    font_entity: stet_core::object::EntityId,
+    font_entity: EntityId,
     transform: &Matrix,
 ) -> Result<PsObject, PsError> {
-    // Read the existing FontMatrix
-    let fm_key = DictKey::Name(ctx.name_cache.n_font_matrix);
-    let fm_obj = ctx
-        .dicts
-        .get(font_entity, &fm_key)
-        .ok_or(PsError::InvalidFont)?;
+    let global = ctx.vm_alloc_mode;
+    FontCopies::new(*transform, global).copy(ctx, font_entity, 1)
+}
 
-    let (fm_entity, fm_start, fm_len) = match fm_obj.value {
-        PsValue::Array { entity, start, len } => (entity, start, len),
-        _ => return Err(PsError::InvalidFont),
-    };
+/// The copies one `makefont` makes: of the font it is given, and of every
+/// Type 0 font below that one.
+struct FontCopies {
+    transform: Matrix,
+    /// Whether the copies go in global VM.
+    global: bool,
+    /// The copies made, by the font each is of: a font listed more than
+    /// once is copied once, so that the work is bounded by the fonts there
+    /// are rather than by the ways down to them.
+    made: FxHashMap<EntityId, PsObject>,
+}
 
-    let fm_elems = ctx.arrays.get(fm_entity, fm_start, fm_len);
-    let old_fm = read_matrix_from_array(fm_elems)?;
-
-    // Glyph space maps through the font's own matrix first, then `transform`
-    // (PLRM `makefont`): FontMatrix × transform in PostScript's row-vector
-    // notation, the other way round in `multiply`'s column-vector one.
-    let new_fm = transform.multiply(&old_fm);
-
-    // Create a shallow copy of the font dict
-    // We copy all entries from the original dict to a new dict
-    let new_max = ctx.dicts.max_length(font_entity);
-    let new_dict = crate::vm_ops::alloc_dict(ctx, new_max, b"font");
-
-    // Copy all entries
-    let keys: Vec<DictKey> = ctx.dicts.keys(font_entity).cloned().collect();
-    for key in keys {
-        if let Some(val) = ctx.dicts.get(font_entity, &key) {
-            ctx.dicts.put(new_dict, key, val);
+impl FontCopies {
+    fn new(transform: Matrix, global: bool) -> Self {
+        Self {
+            transform,
+            global,
+            made: FxHashMap::default(),
         }
     }
 
-    // Replace FontMatrix with new composed matrix
-    let new_fm_items: Vec<PsObject> = new_fm
-        .to_array()
-        .iter()
-        .map(|&v| PsObject::real(v))
-        .collect();
-    let new_fm_entity =
-        crate::vm_ops::alloc_array_from_in(ctx, &new_fm_items, new_dict.is_global());
-    ctx.dicts
-        .put(new_dict, fm_key, PsObject::array(new_fm_entity, 6));
+    /// An `FDepVector` with each Type 0 font of `fdep` replaced by its copy,
+    /// and its other fonts as they are: `makefont` applies its
+    /// transformation "recursively to all descendant Type 0 fonts but not
+    /// to base fonts or CIDFonts" (PLRM 5.10.3), since a show uses the
+    /// matrix of a glyph's immediate parent alone. `None` when no font of
+    /// `fdep` is a Type 0 font. The fonts of `fdep` are `level` levels down,
+    /// the root being the first: `invalidfont` below the depth a font can
+    /// be shown at, which also ends a font that is its own descendant.
+    fn descendants(
+        &mut self,
+        ctx: &mut Context,
+        fdep: &[PsObject],
+        level: usize,
+    ) -> Result<Option<PsObject>, PsError> {
+        let mut made = fdep.to_vec();
+        let mut any = false;
+        for font in &mut made {
+            let PsValue::Dict(entity) = font.value else {
+                continue;
+            };
+            if !is_type0(ctx, entity) {
+                continue;
+            }
+            any = true;
+            if let Some(&copy) = self.made.get(&entity) {
+                *font = copy;
+                continue;
+            }
+            if level > MAX_TYPE0_DEPTH {
+                return Err(PsError::InvalidFont);
+            }
+            *font = self.copy(ctx, entity, level)?;
+            self.made.insert(entity, *font);
+        }
+        if !any {
+            return Ok(None);
+        }
+        let array = crate::vm_ops::alloc_array_from_in(ctx, &made, self.global);
+        Ok(Some(PsObject::array(array, made.len() as u32)))
+    }
 
-    // Remove FID (per PLRM — scaled/transformed fonts don't keep the original FID)
-    ctx.dicts
-        .remove(new_dict, &DictKey::Name(ctx.name_cache.n_fid));
+    /// The copy of `font_entity`, `level` levels down.
+    fn copy(
+        &mut self,
+        ctx: &mut Context,
+        font_entity: EntityId,
+        level: usize,
+    ) -> Result<PsObject, PsError> {
+        // Read the existing FontMatrix
+        let fm_key = DictKey::Name(ctx.name_cache.n_font_matrix);
+        let fm_obj = ctx
+            .dicts
+            .get(font_entity, &fm_key)
+            .ok_or(PsError::InvalidFont)?;
 
-    Ok(PsObject::dict(new_dict))
+        let (fm_entity, fm_start, fm_len) = match fm_obj.value {
+            PsValue::Array { entity, start, len } => (entity, start, len),
+            _ => return Err(PsError::InvalidFont),
+        };
+
+        let fm_elems = ctx.arrays.get(fm_entity, fm_start, fm_len);
+        let old_fm = read_matrix_from_array(fm_elems)?;
+
+        // Glyph space maps through the font's own matrix first, then
+        // `transform` (PLRM `makefont`): FontMatrix × transform in
+        // PostScript's row-vector notation, the other way round in
+        // `multiply`'s column-vector one.
+        let new_fm = self.transform.multiply(&old_fm);
+
+        // The Type 0 fonts below, which the copy gets copies of.
+        let fdep_key = DictKey::Name(ctx.names.intern(b"FDepVector"));
+        let fdep = match ctx.dicts.get(font_entity, &fdep_key).map(|o| o.value) {
+            Some(
+                PsValue::Array { entity, start, len } | PsValue::PackedArray { entity, start, len },
+            ) if is_type0(ctx, font_entity) => {
+                let fonts = ctx.arrays.get(entity, start, len).to_vec();
+                self.descendants(ctx, &fonts, level + 1)?
+            }
+            _ => None,
+        };
+
+        // Create a shallow copy of the font dict
+        let new_max = ctx.dicts.max_length(font_entity);
+        let new_dict = crate::vm_ops::alloc_dict_in(ctx, new_max, b"font", self.global);
+        let keys: Vec<DictKey> = ctx.dicts.keys(font_entity).cloned().collect();
+        for key in keys {
+            if let Some(val) = ctx.dicts.get(font_entity, &key) {
+                ctx.dicts.put(new_dict, key, val);
+            }
+        }
+
+        // Replace FontMatrix with new composed matrix
+        let new_fm_items: Vec<PsObject> = new_fm
+            .to_array()
+            .iter()
+            .map(|&v| PsObject::real(v))
+            .collect();
+        let new_fm_entity = crate::vm_ops::alloc_array_from_in(ctx, &new_fm_items, self.global);
+        ctx.dicts
+            .put(new_dict, fm_key, PsObject::array(new_fm_entity, 6));
+        if let Some(fdep) = fdep {
+            ctx.dicts.put(new_dict, fdep_key, fdep);
+        }
+
+        // Remove FID (per PLRM — scaled/transformed fonts don't keep the original FID)
+        ctx.dicts
+            .remove(new_dict, &DictKey::Name(ctx.name_cache.n_fid));
+
+        Ok(PsObject::dict(new_dict))
+    }
 }
 
 #[cfg(test)]

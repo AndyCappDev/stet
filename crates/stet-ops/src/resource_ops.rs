@@ -208,6 +208,7 @@ pub fn op_defineresource(ctx: &mut Context) -> Result<(), PsError> {
         && let PsValue::Dict(font) = ctx.o_stack.peek(1)?.value
     {
         crate::cid_ops::insert_cidfont_type(ctx, font);
+        crate::char_mapping::complete_type0(ctx, font)?;
     }
 
     // Look up DefineResource in impl dict

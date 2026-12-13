@@ -476,6 +476,62 @@ fn pdf_output_draws_a_cidfont_at_any_font_number() {
     assert_same_fills(&expected, &pdf_fills(&ps));
 }
 
+/// A CIDFont in a Type 0 font nested in another draws through the matrix
+/// of its immediate parent, which holds the root's, and reaches PDF output
+/// in the root's writing mode, at whatever font number and place in
+/// `FDepVector` it has.
+#[cfg(feature = "pdf-output")]
+#[test]
+fn pdf_output_draws_cidfonts_in_nested_type_0_fonts() {
+    for wmode in [0, 1] {
+        let mut ps = b"%!PS\n<< /PageSize [600 400] >> setpagedevice\n".to_vec();
+        ps.extend(font(false));
+        ps.extend(
+            format!(
+                "{MIXED}/Nested << /FontType 0 /FMapType 2 /FontMatrix [1 0 0 2 0 0]\n\
+                 /WMode {wmode} /Encoding [1 0] /FDepVector [/F findfont /M findfont] >>\n\
+                 definefont 50 scalefont setfont\n\
+                 10 200 moveto <0041 010002 0042 010001 0043> show {MARK}\n\
+                 10 300 moveto <0041 010002> [60 70] xshow {MARK}\n\
+                 200 300 moveto {{ pop pop 1 string dup 0 4 -1 roll put show }}\n\
+                 <0041 010002> cshow {MARK}\nshowpage\n"
+            )
+            .bytes(),
+        );
+        let expected = ps_fills(&ps);
+        assert_eq!(expected.len(), 12, "{expected:?}");
+        // CID 1's 10 × 10 square at 50 points, twice as tall.
+        let size = [
+            expected[0][2] - expected[0][0],
+            expected[0][3] - expected[0][1],
+        ];
+        assert_eq!(size, [5.0, 10.0], "{expected:?}");
+        assert_same_fills(&expected, &pdf_fills(&ps));
+    }
+}
+
+/// A font whose `Encoding` gives font number 0 a later font of
+/// `FDepVector`: its CIDs are that CIDFont's in PDF output too.
+#[cfg(feature = "pdf-output")]
+#[test]
+fn pdf_output_takes_font_number_0_through_the_encoding() {
+    let mut ps = b"%!PS\n<< /PageSize [600 400] >> setpagedevice\n".to_vec();
+    ps.extend(font(false));
+    ps.extend(
+        format!(
+            "/Swapped << /FontType 0 /FMapType 4 /FontMatrix [1 0 0 1 0 0] /Encoding [1 0]\n\
+             /FDepVector [/Helvetica findfont /T1CID /CIDFont findresource] >>\n\
+             definefont 100 scalefont setfont\n\
+             10 100 moveto <01C202> show {MARK}\nshowpage\n"
+        )
+        .bytes(),
+    );
+    let expected = ps_fills(&ps);
+    // CID 1, Helvetica's B, CID 2 and the marker.
+    assert_eq!(expected.len(), 4, "{expected:?}");
+    assert_same_fills(&expected, &pdf_fills(&ps));
+}
+
 /// Fonts `makefont` made of one CIDFont share its embedded font, and each
 /// keeps its own matrix, whichever came first. They all drew with the
 /// first one's.

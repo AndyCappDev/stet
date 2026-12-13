@@ -28,6 +28,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Composite fonts nest.** A Type 0 font may have Type 0 fonts among its
+  descendants (PLRM 5.10.3), five deep; one that was its own descendant
+  crashed the interpreter. stet gave the nested font one byte
+  at a time, so one that takes two raised `rangecheck`, and an escape could
+  neither select a font for longer than a character in a nested font nor
+  reach the font above it. `definefont`, `makefont`, `scalefont` and
+  `selectfont` now carry a font's matrix into the Type 0 fonts below it, so
+  `cshow` hands its procedure the base font at the size shown. A CMap's
+  `bfchar` code may select in a nested font too. `definefont` and
+  `composefont` refuse, with `invalidfont`, the fonts the PLRM bars as
+  descendants — FMapType 7 and 8 under any font, and 3 under any but 3 and
+  7 — and `definefont` inserts the `EscChar`, `ShiftIn` and `ShiftOut` a
+  font needs.
+- **`widthshow` in composite fonts of FMapType 4 and 5** compares with the
+  font number times 128, plus the code (PLRM, `widthshow`); it took 256, as
+  for the other types.
+- **A composite font's matrix may move its base fonts.** The translation in
+  a Type 0 font's `FontMatrix` was applied to CIDFonts and dropped for base
+  fonts.
+- **CID text in PDF output comes from the CIDFont that was shown** when a
+  composite font's `Encoding` does not start with 0: the PDF named the
+  first font of `FDepVector`.
 - **Type 42 text in PDF output is readable.** PostScript finds a TrueType
   glyph through the font's `CharStrings` and never reads the TrueType
   `cmap` table, which pdftops, for one, leaves out. stet embedded the font

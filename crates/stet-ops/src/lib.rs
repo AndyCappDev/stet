@@ -81,6 +81,7 @@ pub mod type_ops;
 pub mod userpath_ops;
 pub mod vm_ops;
 
+mod char_mapping;
 mod template;
 mod text_record;
 

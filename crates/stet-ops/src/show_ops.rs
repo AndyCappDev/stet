@@ -5,10 +5,9 @@
 //! Text show operators: show, ashow, widthshow, awidthshow, kshow,
 //! stringwidth, charpath, setcachedevice, setcharwidth.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use stet_core::cmap::{CmapTables, Selector, Target};
+use stet_core::cmap::Selector;
 use stet_core::context::{CidGlyphMetrics, Context};
 use stet_core::dict::DictKey;
 use stet_core::error::PsError;
@@ -22,6 +21,9 @@ use stet_graphics::color::{DashPattern, FillRule, LineCap, LineJoin};
 use stet_graphics::device::{FillParams, StrokeParams, TextParams};
 use stet_graphics::display_list::DisplayElement;
 
+use crate::char_mapping::{
+    Descendant, ShownCode, code_value, descendant, first_descendant, type0_codes,
+};
 use crate::text_record;
 
 /// `show`: string → —
@@ -397,8 +399,8 @@ pub fn op_cshow(ctx: &mut Context) -> Result<(), PsError> {
 
 /// `cshow` with Type 0 font `font_obj`: for each code of `bytes`, call
 /// `proc` with the code, the glyph's width, and the selected descendant,
-/// scaled by the Type 0 font's matrix, as the current font (PLRM, `cshow`;
-/// Ghostscript gives the same). Escape and shift bytes select a font and
+/// scaled by the matrix of the Type 0 font it is in, as the current font
+/// (PLRM, `cshow`; Ghostscript gives the same). Escape and shift bytes select a font and
 /// are no character. The code is the string's,
 /// its last byte if longer, when a CIDFont or a glyph name is selected,
 /// the selected character code's last byte for a code, and 0 for an
@@ -415,11 +417,11 @@ fn cshow_type0(
     bytes: &[u8],
     proc: PsObject,
 ) -> Result<(), PsError> {
-    let type0_fm = read_font_matrix(ctx, font_entity);
     let wmode = font_wmode(ctx, font_entity);
     for c in type0_codes(ctx, font_entity, bytes)? {
-        let font_num = c.target.font;
-        let (code, (wx, wy), desc, pending) = match descendant(ctx, font_entity, font_num)? {
+        let type0_fm = read_font_matrix(ctx, c.parent);
+        let (code, (wx, wy), desc, pending) = match descendant(ctx, c.parent, c.target.font)? {
+            Descendant::Type0(_) => return Err(PsError::InvalidFont),
             Descendant::Cid(cidfont) => {
                 let cid = c.cid_selector();
                 let width = measure_cid_run(ctx, cidfont, wmode, &type0_fm, &[cid])?;
@@ -444,7 +446,7 @@ fn cshow_type0(
                 (code, width, base, pending)
             }
         };
-        let proc_font = cshow_font(ctx, font_entity, font_num, desc, &type0_fm)?;
+        let proc_font = cshow_font(ctx, c.parent, c.target.font, desc, &type0_fm)?;
         ctx.o_stack.push(PsObject::int(code as i32))?;
         ctx.o_stack.push(PsObject::real(wx))?;
         ctx.o_stack.push(PsObject::real(wy))?;
@@ -464,24 +466,24 @@ fn cshow_type0(
 }
 
 /// The font `cshow` makes current for descendant `font_num` (`desc`) of
-/// Type 0 font `root`: `desc` with `type0_fm` joined to its matrix, as
-/// `makefont` makes it, made once per Type 0 font and kept in
-/// [`Context::cshow_fonts`].
+/// Type 0 font `parent`: `desc` with `type0_fm`, the matrix of `parent`,
+/// joined to its own, as `makefont` makes it, made once per Type 0 font and
+/// kept in [`Context::cshow_fonts`].
 fn cshow_font(
     ctx: &mut Context,
-    root: EntityId,
+    parent: EntityId,
     font_num: usize,
     desc: PsObject,
     type0_fm: &Matrix,
 ) -> Result<PsObject, PsError> {
-    if let Some(font) = ctx.cshow_fonts.get(&(root, font_num)) {
+    if let Some(font) = ctx.cshow_fonts.get(&(parent, font_num)) {
         return Ok(*font);
     }
     let PsValue::Dict(desc_entity) = desc.value else {
         return Err(PsError::InvalidFont);
     };
     let font = crate::font_ops::copy_font_with_matrix(ctx, desc_entity, type0_fm)?;
-    ctx.cshow_fonts.insert((root, font_num), font);
+    ctx.cshow_fonts.insert((parent, font_num), font);
     Ok(font)
 }
 
@@ -503,7 +505,8 @@ fn cshow_cid(ctx: &Context) -> Result<(EntityId, i32, ShownCode), PsError> {
         return Err(PsError::InvalidFont);
     };
     let code = ctx.cshow_pending_code.unwrap_or(cid as u32);
-    Ok((root, font_wmode(ctx, root), ShownCode::cid(code, cid)))
+    let wmode = font_wmode(ctx, root);
+    Ok((root, wmode, ShownCode::cid(root, code, cid)))
 }
 
 /// With CIDFont `font_obj` current and a CID pending: the Type 0 font and
@@ -519,16 +522,18 @@ fn pending_cid_target(
     font_obj: PsObject,
     font_entity: EntityId,
 ) -> Result<((EntityId, usize), EntityId, i32, ShownCode), PsError> {
-    let (root, wmode, code) = cshow_cid(ctx)?;
-    let cshow_num = ctx
+    let (_, wmode, code) = cshow_cid(ctx)?;
+    // Each font `cshow` makes is a copy of its own, of one descendant of
+    // one Type 0 font: the root, or one nested in it.
+    let cshow_target = ctx
         .cshow_fonts
         .iter()
-        .find(|((r, _), f)| *r == root && f.value == font_obj.value)
-        .map(|((_, n), _)| *n);
-    match cshow_num {
-        Some(font_num) => match descendant(ctx, root, font_num)? {
-            Descendant::Cid(cidfont) => Ok(((root, font_num), cidfont, wmode, code)),
-            Descendant::Base(_) => Err(PsError::InvalidFont),
+        .find(|(_, f)| f.value == font_obj.value)
+        .map(|(target, _)| *target);
+    match cshow_target {
+        Some((parent, font_num)) => match descendant(ctx, parent, font_num)? {
+            Descendant::Cid(cidfont) => Ok(((parent, font_num), cidfont, wmode, code)),
+            _ => Err(PsError::InvalidFont),
         },
         None => {
             let PsValue::Dict(text_font) = cid_glyphshow_font(ctx, font_obj)?.value else {
@@ -537,284 +542,6 @@ fn pending_cid_target(
             Ok(((text_font, 0), font_entity, wmode, code))
         }
     }
-}
-
-/// One character code of a string shown with a CMap-keyed Type 0 font.
-struct CmapCode {
-    /// Where the code starts in the string, and its length in bytes.
-    start: usize,
-    len: usize,
-    /// What the CMap maps the code to.
-    target: Target,
-}
-
-/// A CMap's tables, read the first time text is shown with it and kept on
-/// the context: reading them for every string made a large CMap cost
-/// seconds.
-fn cmap_tables(ctx: &mut Context, cmap: EntityId) -> Arc<CmapTables> {
-    if let Some(tables) = ctx.cmap_tables.get(&cmap) {
-        return Arc::clone(tables);
-    }
-    let tables = Arc::new(CmapTables::read(ctx, cmap));
-    ctx.cmap_tables.insert(cmap, Arc::clone(&tables));
-    tables
-}
-
-/// The CMap dictionary of a Type 0 font and the font number its `usefont`
-/// selects.
-fn font_cmap(ctx: &Context, font_entity: EntityId) -> Option<(EntityId, usize)> {
-    let cmap_name_id = ctx.names.find(b"CMap")?;
-    let cmap_obj = ctx.dicts.get(font_entity, &DictKey::Name(cmap_name_id))?;
-    let cmap_entity = match cmap_obj.value {
-        PsValue::Dict(e) => e,
-        _ => return None,
-    };
-    let font_num = ctx
-        .names
-        .find(b"CurrentFontNum")
-        .and_then(|id| ctx.dicts.get(cmap_entity, &DictKey::Name(id)))
-        .and_then(|obj| obj.as_i32())
-        .unwrap_or(0) as usize;
-    Some((cmap_entity, font_num))
-}
-
-/// Split `bytes` into the character codes of a CMap-keyed Type 0 font and
-/// map each to its target ([`CmapTables::decode`]). Codes take their length
-/// from the codespace, so one- and two-byte codes can mix, or from a
-/// mapping when no mapping of that length holds the code.
-fn decode_cmap_codes(
-    ctx: &mut Context,
-    font_entity: EntityId,
-    bytes: &[u8],
-) -> Option<(Vec<CmapCode>, usize)> {
-    let (cmap_entity, font_num) = font_cmap(ctx, font_entity)?;
-    let tables = cmap_tables(ctx, cmap_entity);
-    if tables.is_empty() {
-        return None;
-    }
-    let mut codes = Vec::new();
-    let mut pos = 0;
-    while let Some((len, target)) = tables.decode(&bytes[pos..]) {
-        codes.push(CmapCode {
-            start: pos,
-            len,
-            target,
-        });
-        pos += len;
-    }
-    Some((codes, font_num))
-}
-
-/// A character of a string shown with a Type 0 font that is not
-/// CMap-keyed (FMapType 2–8): the code as the string spells it, the font
-/// number, and the character code within that font.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct FmapChar {
-    code: u32,
-    font: usize,
-    char_code: u32,
-}
-
-/// The entries of a Type 0 font that drive the PLRM's character-mapping
-/// algorithms (5.10.1, Table 5.11).
-struct FmapKeys<'a> {
-    fmap_type: i32,
-    esc: u8,
-    shift_in: u8,
-    shift_out: u8,
-    /// `SubsVector`, for FMapType 6.
-    subs: &'a [u8],
-}
-
-/// Split `bytes` into the characters of a Type 0 font with FMapType 2–8
-/// (PLRM 5.10.1). A font number chosen by an escape or shift byte lasts to
-/// the end of the string, and every string starts in font 0. As in
-/// Ghostscript, a string that ends inside a multiple-byte code, or with an
-/// escape and no font number after it, is a `rangecheck`. An escape after
-/// an escape selects font 0 and is its character code (PLRM 5.10.3: the
-/// font has no parent to ascend to), except in FMapType 7, where the next
-/// byte is font 256 + n.
-fn decode_fmap(keys: &FmapKeys, bytes: &[u8]) -> Result<Vec<FmapChar>, PsError> {
-    let mut chars = Vec::new();
-    let mut font = 0usize;
-    let mut pos = 0;
-    let single = |b: u8, font: usize| FmapChar {
-        code: b as u32,
-        font,
-        char_code: b as u32,
-    };
-    while pos < bytes.len() {
-        let b = bytes[pos];
-        match keys.fmap_type {
-            // 8/8: font number, then character code. 9/7: the first byte
-            // and the high bit of the second are the font number.
-            2 | 5 => {
-                let c = *bytes.get(pos + 1).ok_or(PsError::RangeCheck)?;
-                let code = ((b as u32) << 8) | c as u32;
-                chars.push(if keys.fmap_type == 2 {
-                    FmapChar {
-                        code,
-                        font: b as usize,
-                        char_code: c as u32,
-                    }
-                } else {
-                    FmapChar {
-                        code,
-                        font: (code >> 7) as usize,
-                        char_code: code & 0x7f,
-                    }
-                });
-                pos += 2;
-            }
-            // 1/7: the high bit is the font number.
-            4 => {
-                chars.push(FmapChar {
-                    code: b as u32,
-                    font: (b >> 7) as usize,
-                    char_code: (b & 0x7f) as u32,
-                });
-                pos += 1;
-            }
-            6 => {
-                let (c, len) = decode_subs_vector(keys.subs, &bytes[pos..])?;
-                chars.push(c);
-                pos += len;
-            }
-            3 | 7 if b == keys.esc => {
-                let n = *bytes.get(pos + 1).ok_or(PsError::RangeCheck)?;
-                if n == keys.esc && keys.fmap_type == 7 {
-                    let n = *bytes.get(pos + 2).ok_or(PsError::RangeCheck)?;
-                    font = 256 + n as usize;
-                    pos += 3;
-                } else if n == keys.esc {
-                    font = 0;
-                    chars.push(single(n, font));
-                    pos += 2;
-                } else {
-                    font = n as usize;
-                    pos += 2;
-                }
-            }
-            8 if b == keys.shift_out => {
-                font = 1;
-                pos += 1;
-            }
-            8 if b == keys.shift_in => {
-                font = 0;
-                pos += 1;
-            }
-            _ => {
-                chars.push(single(b, font));
-                pos += 1;
-            }
-        }
-    }
-    Ok(chars)
-}
-
-/// The first character of `bytes` under `SubsVector` mapping (FMapType 6,
-/// PLRM 5.10.1): the vector's first byte is one less than the code
-/// length; the rest are the sizes of consecutive code ranges, one per
-/// font, each as long as a code, with an implicit last range holding every
-/// code after them. The character code is the code less its range's base.
-/// Returns the character and the bytes it took.
-fn decode_subs_vector(subs: &[u8], bytes: &[u8]) -> Result<(FmapChar, usize), PsError> {
-    let len = *subs.first().ok_or(PsError::InvalidFont)? as usize + 1;
-    if len > 4 {
-        return Err(PsError::InvalidFont);
-    }
-    let code_bytes = bytes.get(..len).ok_or(PsError::RangeCheck)?;
-    let code = code_value(code_bytes);
-    let mut base = 0u64;
-    let mut font = 0;
-    for size in subs[1..].chunks_exact(len) {
-        let size = code_value(size) as u64;
-        if (code as u64) < base + size {
-            break;
-        }
-        base += size;
-        font += 1;
-    }
-    Ok((
-        FmapChar {
-            code,
-            font,
-            char_code: (code as u64 - base) as u32,
-        },
-        len,
-    ))
-}
-
-/// The characters of `bytes` in Type 0 font `font_entity`, which has no
-/// CMap, with what each selects: a character code in a base or composite
-/// descendant, or a CID in a CIDFont. A font with no mapping the PLRM
-/// defines takes each byte as a character of font 0.
-fn fmap_codes(
-    ctx: &mut Context,
-    font_entity: EntityId,
-    bytes: &[u8],
-) -> Result<Vec<ShownCode>, PsError> {
-    let get = |key: &[u8]| {
-        ctx.names
-            .find(key)
-            .and_then(|id| ctx.dicts.get(font_entity, &DictKey::Name(id)))
-    };
-    let byte_key = |key: &[u8], default: u8| {
-        get(key)
-            .and_then(|o| o.as_i32())
-            .map_or(default, |v| v as u8)
-    };
-    let chars = match get(b"FMapType").and_then(|o| o.as_i32()) {
-        Some(fmap_type @ 2..=8) => {
-            let subs = match get(b"SubsVector").map(|o| o.value) {
-                Some(PsValue::String { entity, start, len }) => {
-                    ctx.strings.get(entity, start, len).to_vec()
-                }
-                _ => Vec::new(),
-            };
-            let keys = FmapKeys {
-                fmap_type,
-                esc: byte_key(b"EscChar", 255),
-                shift_in: byte_key(b"ShiftIn", 15),
-                shift_out: byte_key(b"ShiftOut", 14),
-                subs: &subs,
-            };
-            decode_fmap(&keys, bytes)?
-        }
-        _ => bytes
-            .iter()
-            .map(|&b| FmapChar {
-                code: b as u32,
-                font: 0,
-                char_code: b as u32,
-            })
-            .collect(),
-    };
-    // Whether each font number selects a CIDFont, looked up once per font.
-    let mut cidfont: HashMap<usize, bool> = HashMap::new();
-    let mut codes = Vec::with_capacity(chars.len());
-    for c in chars {
-        let is_cid = match cidfont.get(&c.font) {
-            Some(&is_cid) => is_cid,
-            None => {
-                let is_cid = matches!(descendant(ctx, font_entity, c.font)?, Descendant::Cid(_));
-                cidfont.insert(c.font, is_cid);
-                is_cid
-            }
-        };
-        codes.push(ShownCode {
-            code: c.code,
-            target: Target {
-                font: c.font,
-                selector: if is_cid {
-                    Selector::Cid(c.char_code as i32)
-                } else {
-                    Selector::Code(c.char_code)
-                },
-            },
-        });
-    }
-    Ok(codes)
 }
 
 /// Get the character count for a string with the current font.
@@ -2083,8 +1810,6 @@ fn render_show_composite(
         return Ok(());
     }
 
-    let type0_fm = read_font_matrix(ctx, font_entity);
-
     // Each descendant's run moves the current point, from a point that must
     // exist and under a CTM that must be invertible, as for any show.
     ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
@@ -2110,7 +1835,7 @@ fn render_show_composite(
                 .cshow_pending_code
                 .take()
                 .unwrap_or_else(|| code_value(bytes));
-            vec![ShownCode::cid(code, cid)]
+            vec![ShownCode::cid(font_entity, code, cid)]
         }
         None => type0_codes(ctx, font_entity, bytes)?,
     };
@@ -2121,12 +1846,14 @@ fn render_show_composite(
         cx,
         cy,
     };
-    for run in codes.chunk_by(|a, b| a.target.font == b.target.font) {
-        let desc = descendant(ctx, font_entity, run[0].target.font)?;
-        match desc {
+    for run in codes.chunk_by(ShownCode::same_font) {
+        let (parent, font_num) = (run[0].parent, run[0].target.font);
+        let type0_fm = read_font_matrix(ctx, parent);
+        match descendant(ctx, parent, font_num)? {
+            Descendant::Type0(_) => return Err(PsError::InvalidFont),
             Descendant::Cid(cidfont_entity) => show_cid_run(
                 ctx,
-                (font_entity, run[0].target.font),
+                (parent, font_num),
                 (cidfont_entity, cidfont_entity),
                 wmode,
                 &type0_fm,
@@ -2139,169 +1866,13 @@ fn render_show_composite(
     Ok(())
 }
 
-/// A character code of a CMap-keyed Type 0 font, and what its CMap maps it
-/// to.
-#[derive(Clone, Copy)]
-struct ShownCode {
-    /// The code's bytes as a number, big-endian.
-    code: u32,
-    target: Target,
-}
-
-impl ShownCode {
-    /// Code `code` mapped to CID `cid` in font 0.
-    fn cid(code: u32, cid: i32) -> Self {
-        Self {
-            code,
-            target: Target {
-                font: 0,
-                selector: Selector::Cid(cid),
-            },
-        }
-    }
-
-    /// The CID a CIDFont shows for the code: CID 0 for a selector that is
-    /// not a CID.
-    fn cid_selector(&self) -> i32 {
-        match self.target.selector {
-            Selector::Cid(cid) => cid,
-            _ => 0,
-        }
-    }
-
-    /// The integer `widthshow` compares its `char` with (PLRM, `widthshow`):
-    /// for a character code selected in font f, (f · 256) + the code; for a
-    /// CID or a glyph name, the whole input code.
-    fn widthshow_key(&self) -> i64 {
-        match self.target.selector {
-            Selector::Code(c) => (self.target.font as i64) * 256 + (c & 0xff) as i64,
-            _ => self.code as i64,
-        }
-    }
-}
-
-/// A byte string's value, big-endian.
-fn code_value(bytes: &[u8]) -> u32 {
-    bytes.iter().fold(0u32, |a, &b| (a << 8) | b as u32)
-}
-
-/// The codes of `bytes` in Type 0 font `font_entity`, with their targets:
-/// through its CMap (FMapType 9), or through the mapping its `FMapType`
-/// names.
-fn type0_codes(
-    ctx: &mut Context,
-    font_entity: EntityId,
-    bytes: &[u8],
-) -> Result<Vec<ShownCode>, PsError> {
-    if let Some((codes, _)) = decode_cmap_codes(ctx, font_entity, bytes) {
-        return Ok(codes
-            .iter()
-            .map(|c| ShownCode {
-                code: code_value(&bytes[c.start..c.start + c.len]),
-                target: c.target,
-            })
-            .collect());
-    }
-    if has_cmap(ctx, font_entity) {
-        // A CMap with no codespace: each byte a CID of font 0.
-        return Ok(bytes
-            .iter()
-            .map(|&b| ShownCode::cid(b as u32, b as i32))
-            .collect());
-    }
-    fmap_codes(ctx, font_entity, bytes)
-}
-
-/// A Type 0 font's descendant: a CIDFont, which takes CIDs, or a base font,
-/// which takes character codes and glyph names.
-enum Descendant {
-    Cid(EntityId),
-    Base(PsObject),
-}
-
-/// Whether Type 0 font `font_entity` is CMap-keyed (FMapType 9).
-fn has_cmap(ctx: &Context, font_entity: EntityId) -> bool {
-    ctx.names
-        .find(b"CMap")
-        .and_then(|id| ctx.dicts.get(font_entity, &DictKey::Name(id)))
-        .is_some()
-}
-
-/// The first descendant of Type 0 font `font_entity`, whatever its type.
-fn first_descendant(ctx: &mut Context, font_entity: EntityId) -> Result<EntityId, PsError> {
-    let fdep_name = ctx.names.intern(b"FDepVector");
-    match ctx
-        .dicts
-        .get(font_entity, &DictKey::Name(fdep_name))
-        .map(|o| o.value)
-    {
-        Some(PsValue::Array { entity, start, .. }) => {
-            match ctx.arrays.get_element(entity, start).value {
-                PsValue::Dict(e) => Ok(e),
-                _ => Err(PsError::InvalidFont),
-            }
-        }
-        _ => Err(PsError::InvalidFont),
-    }
-}
-
-/// Descendant `font_num` of Type 0 font `font_entity`: the font number
-/// indexes the font's `Encoding`, and the integer there its `FDepVector`
-/// (PLRM 5.10.1). A font number past the end of `Encoding` is a
-/// `rangecheck`, as in Ghostscript.
-fn descendant(
-    ctx: &mut Context,
-    font_entity: EntityId,
-    font_num: usize,
-) -> Result<Descendant, PsError> {
-    let font_num = match ctx
-        .dicts
-        .get(font_entity, &DictKey::Name(ctx.name_cache.n_encoding))
-        .map(|o| o.value)
-    {
-        Some(PsValue::Array { entity, start, len }) => {
-            if font_num >= len as usize {
-                return Err(PsError::RangeCheck);
-            }
-            let index = ctx.arrays.get_element(entity, start + font_num as u32);
-            usize::try_from(index.as_i32().ok_or(PsError::InvalidFont)?)
-                .map_err(|_| PsError::RangeCheck)?
-        }
-        _ => font_num,
-    };
-    let fdep_name = ctx.names.intern(b"FDepVector");
-    let (entity, start, len) = match ctx
-        .dicts
-        .get(font_entity, &DictKey::Name(fdep_name))
-        .map(|o| o.value)
-    {
-        Some(PsValue::Array { entity, start, len }) => (entity, start, len),
-        _ => return Err(PsError::InvalidFont),
-    };
-    if font_num >= len as usize {
-        return Err(PsError::InvalidFont);
-    }
-    let font = ctx.arrays.get_element(entity, start + font_num as u32);
-    let PsValue::Dict(desc) = font.value else {
-        return Err(PsError::InvalidFont);
-    };
-    let is_cidfont = ctx
-        .names
-        .find(b"CIDFontType")
-        .is_some_and(|id| ctx.dicts.get(desc, &DictKey::Name(id)).is_some());
-    Ok(if is_cidfont {
-        Descendant::Cid(desc)
-    } else {
-        Descendant::Base(font)
-    })
-}
-
 /// Run `f` with base font `desc` as the current font, in its glyph space
 /// as the Type 0 font places it: the Type 0 `FontMatrix` (`type0_fm`)
 /// joins the CTM, so the descendant's glyphs map through its own matrix,
 /// then the Type 0 font's, then the CTM (PLRM 5.10). The current point is
-/// in device space, so it carries through. Both are put back, on an error
-/// too.
+/// in device space, so it carries through, moved for the while by the Type 0
+/// matrix's translation: a glyph is set from the current point, and that
+/// matrix puts it that far away. All three are put back, on an error too.
 fn in_descendant<R>(
     ctx: &mut Context,
     desc: PsObject,
@@ -2310,18 +1881,20 @@ fn in_descendant<R>(
 ) -> Result<R, PsError> {
     let saved_font = ctx.gstate.current_font.replace(desc);
     let saved_ctm = ctx.gstate.ctm;
+    shift_current_point(ctx, type0_fm.tx, type0_fm.ty);
     ctx.gstate.ctm = saved_ctm.multiply(type0_fm);
     let result = f(ctx);
     ctx.gstate.current_font = saved_font;
     ctx.gstate.ctm = saved_ctm;
+    shift_current_point(ctx, -type0_fm.tx, -type0_fm.ty);
     result
 }
 
 /// Run `f`, a descendant showing the glyphs of `codes`, with the codes
 /// queued for the text it records ([`Context::composite_codes`]), and
-/// nothing left queued after it, whether or not it succeeded. Inside a
-/// composite descendant the outermost font's codes are queued already, and
-/// stay: they are the codes the shown string spells.
+/// nothing left queued after it, whether or not it succeeded. In the
+/// procedure of a Type 3 descendant the codes of the string being shown are
+/// queued already, and stay.
 fn with_composite_codes<R>(
     ctx: &mut Context,
     codes: &[ShownCode],
@@ -2476,11 +2049,12 @@ fn show_cid_run(
             spacing,
         );
     }
-    let text_font = cid_text_font(ctx, font_entity, font_num, text_cidfont)?;
+    let text_font = cid_text_font(ctx, (font_entity, font_num), text_cidfont, wmode)?;
     let cidfont_fm = read_font_matrix(ctx, cidfont_entity);
     let cids: Vec<i32> = codes.iter().map(ShownCode::cid_selector).collect();
     let recording = CidRecording {
         codes: codes.iter().map(|c| c.code).collect(),
+        widthshow_keys: codes.iter().map(|c| c.widthshow_key).collect(),
         text: if ctx.text_capture.is_some() {
             text_record::cid_text_source(ctx, font_entity, cidfont_entity)
         } else {
@@ -2610,7 +2184,7 @@ fn show_proc_cid_run(
                 show_proc_glyphs(ctx, &glyphs, &inner, false, wmode == 1, cid_text)
             })
         })?;
-        if per_glyph && run[0].widthshow_key() == spacing.width_char {
+        if per_glyph && run[0].widthshow_key == spacing.width_char {
             shift_current_point(ctx, spacing.cx, spacing.cy);
         }
     }
@@ -2681,7 +2255,7 @@ fn show_base_run(
                 })?;
             }
         }
-        if spacing.width_char >= 0 && codes[k].widthshow_key() == spacing.width_char {
+        if spacing.width_char >= 0 && codes[k].widthshow_key == spacing.width_char {
             shift_current_point(ctx, spacing.cx, spacing.cy);
         }
         k = end;
@@ -2725,23 +2299,28 @@ fn emit_cid_show_text(
 }
 
 /// The font the Text elements of CIDs from descendant `font_num`
-/// (`cidfont`) of CMap-keyed Type 0 font `root` name, and the `FontMatrix`
-/// to give them in place of its own. A device takes a Type 0 font's glyphs
-/// from its first descendant, so text from any other names that CIDFont
-/// composed with an Identity CMap in the root's writing mode
-/// (`.cidtextfont`), made once and kept in [`Context::cid_text_fonts`],
-/// with the root's matrix.
+/// (`cidfont`) of Type 0 font `parent` name, and the `FontMatrix` to give
+/// them in place of its own. A device takes a Type 0 font's glyphs from its
+/// first descendant, and its writing mode from the font itself, so text
+/// from any other descendant, or in a writing mode `wmode` the root font
+/// gives in place of `parent`'s own (PLRM 5.10.2), names that CIDFont
+/// composed with an Identity CMap in the writing mode (`.cidtextfont`),
+/// made once and kept in [`Context::cid_text_fonts`], with the matrix of
+/// `parent`.
 fn cid_text_font(
     ctx: &mut Context,
-    root: EntityId,
-    font_num: usize,
+    (parent, font_num): (EntityId, usize),
     cidfont: EntityId,
+    wmode: i32,
 ) -> Result<(EntityId, Option<Matrix>), PsError> {
-    if font_num == 0 {
-        return Ok((root, None));
+    if first_descendant(ctx, parent)? == cidfont && font_wmode(ctx, parent) == wmode {
+        return Ok((parent, None));
     }
-    let fm = Some(read_font_matrix(ctx, root));
-    if let Some(PsValue::Dict(font)) = ctx.cid_text_fonts.get(&(root, font_num)).map(|f| f.value) {
+    let fm = Some(read_font_matrix(ctx, parent));
+    let kept = ctx.cid_text_fonts.get(&(parent, font_num)).map(|f| f.value);
+    if let Some(PsValue::Dict(font)) = kept
+        && font_wmode(ctx, font) == wmode
+    {
         return Ok((font, fm));
     }
     let proc = ctx
@@ -2753,7 +2332,7 @@ fn cid_text_font(
         .ok_or(PsError::InvalidFont)?;
     let depth = ctx.o_stack.len();
     ctx.o_stack.push(PsObject::dict(cidfont))?;
-    ctx.o_stack.push(PsObject::int(font_wmode(ctx, root)))?;
+    ctx.o_stack.push(PsObject::int(wmode))?;
     ctx.exec_sync(proc)?;
     if ctx.o_stack.len() != depth + 1 {
         return Err(PsError::InvalidFont);
@@ -2762,7 +2341,7 @@ fn cid_text_font(
     let PsValue::Dict(entity) = font.value else {
         return Err(PsError::InvalidFont);
     };
-    ctx.cid_text_fonts.insert((root, font_num), font);
+    ctx.cid_text_fonts.insert((parent, font_num), font);
     Ok((entity, fm))
 }
 
@@ -2837,7 +2416,7 @@ fn render_composite_truetype_cids(
         *cur_y += wy + extra_ay;
 
         // PLRM, `widthshow`: a CID's adjustment goes by the whole input code.
-        if recording.codes.get(i).map_or(cid as i64, |&c| c as i64) == width_char {
+        if recording.widthshow_keys.get(i) == Some(&width_char) {
             *cur_x += cx;
             *cur_y += cy;
         }
@@ -2849,9 +2428,12 @@ fn render_composite_truetype_cids(
 /// glyphs' text, and to adjust them for `widthshow`.
 #[derive(Default)]
 struct CidRecording {
-    /// The code each CID was shown with, in order: empty where neither
-    /// needs them.
+    /// The code each CID was shown with, in order: empty where no text is
+    /// recorded.
     codes: Vec<u32>,
+    /// The integer `widthshow` compares its `char` with for each CID
+    /// ([`ShownCode::widthshow_key`]): empty where the show adjusts none.
+    widthshow_keys: Vec<i64>,
     text: text_record::CidText,
 }
 
@@ -3590,7 +3172,7 @@ fn render_composite_cff_cids(
         *cur_y += wy + extra_ay;
 
         // PLRM, `widthshow`: a CID's adjustment goes by the whole input code.
-        if recording.codes.get(i).map_or(cid as i64, |&c| c as i64) == width_char {
+        if recording.widthshow_keys.get(i) == Some(&width_char) {
             *cur_x += cx;
             *cur_y += cy;
         }
@@ -4826,8 +4408,6 @@ fn measure_string_width_composite(
     font_entity_id: EntityId,
     bytes: &[u8],
 ) -> Result<(f64, f64), PsError> {
-    let type0_fm = read_font_matrix(ctx, font_entity_id);
-
     let wmode = ctx
         .dicts
         .get(font_entity_id, &DictKey::Name(ctx.name_cache.n_wmode))
@@ -4836,8 +4416,10 @@ fn measure_string_width_composite(
     // Each run of codes measured by its own descendant.
     let codes = type0_codes(ctx, font_entity_id, bytes)?;
     let (mut total_wx, mut total_wy) = (0.0, 0.0);
-    for run in codes.chunk_by(|a, b| a.target.font == b.target.font) {
-        let (wx, wy) = match descendant(ctx, font_entity_id, run[0].target.font)? {
+    for run in codes.chunk_by(ShownCode::same_font) {
+        let type0_fm = read_font_matrix(ctx, run[0].parent);
+        let (wx, wy) = match descendant(ctx, run[0].parent, run[0].target.font)? {
+            Descendant::Type0(_) => return Err(PsError::InvalidFont),
             Descendant::Cid(cidfont_entity) => {
                 let cids: Vec<i32> = run.iter().map(ShownCode::cid_selector).collect();
                 measure_cid_run(ctx, cidfont_entity, wmode, &type0_fm, &cids)?
@@ -4995,8 +4577,6 @@ fn render_charpath_composite(
     font_entity_id: EntityId,
     bytes: &[u8],
 ) -> Result<(), PsError> {
-    let type0_fm = read_font_matrix(ctx, font_entity_id);
-
     // Each descendant's run moves the current point, from a point that must
     // exist and under a CTM that must be invertible, as for any show.
     ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
@@ -5009,12 +4589,15 @@ fn render_charpath_composite(
     // painting path does — `pdftops` builds its text clip path this way.
     if let Some(cid) = ctx.cshow_pending_cid.take() {
         let cidfont_entity = first_descendant(ctx, font_entity_id)?;
+        let type0_fm = read_font_matrix(ctx, font_entity_id);
         return charpath_cid_run(ctx, cidfont_entity, wmode, &type0_fm, &[cid]);
     }
     // Each run of codes by its own descendant.
     let codes = type0_codes(ctx, font_entity_id, bytes)?;
-    for run in codes.chunk_by(|a, b| a.target.font == b.target.font) {
-        match descendant(ctx, font_entity_id, run[0].target.font)? {
+    for run in codes.chunk_by(ShownCode::same_font) {
+        let type0_fm = read_font_matrix(ctx, run[0].parent);
+        match descendant(ctx, run[0].parent, run[0].target.font)? {
+            Descendant::Type0(_) => return Err(PsError::InvalidFont),
             Descendant::Cid(cidfont_entity) => {
                 let cids: Vec<i32> = run.iter().map(ShownCode::cid_selector).collect();
                 charpath_cid_run(ctx, cidfont_entity, wmode, &type0_fm, &cids)?;
@@ -5193,8 +4776,6 @@ fn render_show_displaced_composite(
     displacements: &[f64],
     mode: DisplacementMode,
 ) -> Result<(), PsError> {
-    let type0_fm = read_font_matrix(ctx, font_entity);
-
     let (dev_cpx, dev_cpy) = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
     let ictm = ctx.gstate.ctm.invert().ok_or(PsError::UndefinedResult)?;
     let (cur_x, cur_y) = ictm.transform_point(dev_cpx, dev_cpy);
@@ -5205,11 +4786,14 @@ fn render_show_displaced_composite(
     let codes = type0_codes(ctx, font_entity, bytes)?;
     let wmode = font_wmode(ctx, font_entity);
     let mut first = 0;
-    for run in codes.chunk_by(|a, b| a.target.font == b.target.font) {
-        match descendant(ctx, font_entity, run[0].target.font)? {
+    for run in codes.chunk_by(ShownCode::same_font) {
+        let (parent, font_num) = (run[0].parent, run[0].target.font);
+        let type0_fm = read_font_matrix(ctx, parent);
+        match descendant(ctx, parent, font_num)? {
+            Descendant::Type0(_) => return Err(PsError::InvalidFont),
             Descendant::Cid(cidfont_entity) => show_cid_run_displaced(
                 ctx,
-                (font_entity, run[0].target.font),
+                (parent, font_num),
                 (cidfont_entity, cidfont_entity),
                 wmode,
                 &type0_fm,
@@ -5282,7 +4866,7 @@ fn show_cid_run_displaced(
         }
         return Ok(());
     }
-    let (text_font, text_fm) = cid_text_font(ctx, font_entity, font_num, text_cidfont)?;
+    let (text_font, text_fm) = cid_text_font(ctx, (font_entity, font_num), text_cidfont, wmode)?;
     let type0_fm = *type0_fm;
     let (dev_cpx, dev_cpy) = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
     let ictm = ctx.gstate.ctm.invert().ok_or(PsError::UndefinedResult)?;
@@ -5294,6 +4878,7 @@ fn show_cid_run_displaced(
     let recording = if ctx.text_capture.is_some() {
         CidRecording {
             codes: codes.iter().map(|c| c.code).collect(),
+            widthshow_keys: Vec::new(),
             text: text_record::cid_text_source(ctx, font_entity, cidfont_entity),
         }
     } else {
