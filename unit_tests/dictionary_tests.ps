@@ -36,6 +36,8 @@ userdict /$unittest known not {(unit_tests/unittest.ps) run} if
 
 %% >> mark construction
 << /string (abc) /int 23 >> dup /length [2 index 2] assert
+% a repeated key keeps its first value
+<< /a 1 /b 2 /a 3 >> {dup length exch dup /a get exch /b get} [2 1 2] assert
     % dictionary mark errors
     /string (abc) /int 23 {>>} [/string (abc) /int 23 /unmatchedmark] assert
     << /string (abc) /int {>>} [null /string (abc) /int /rangecheck] dup 0 << put assert

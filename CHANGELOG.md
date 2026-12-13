@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`<< /a 1 /a 2 >>` gives `a` its first value**, as the PLRM's
+  definition of `>>` does; stet kept the last.
 - **Composite fonts nest.** A Type 0 font may have Type 0 fonts among its
   descendants (PLRM 5.10.3), five deep; one that was its own descendant
   crashed the interpreter. stet gave the nested font one byte

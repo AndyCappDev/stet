@@ -151,6 +151,9 @@ pub fn op_array_from_mark(ctx: &mut Context) -> Result<(), PsError> {
 }
 
 /// `>>`: mark key value ... → dict (build dict from mark)
+///
+/// A key given more than once keeps its first value: the PLRM defines `>>` as
+/// `def` run on the pairs from the top of the stack down.
 pub fn op_dict_from_mark(ctx: &mut Context) -> Result<(), PsError> {
     let slice = ctx.o_stack.as_slice();
     let mut mark_pos = None;
@@ -183,7 +186,7 @@ pub fn op_dict_from_mark(ctx: &mut Context) -> Result<(), PsError> {
 
     let dict_entity = crate::vm_ops::alloc_dict(ctx, n_elements / 2, b"");
 
-    for chunk in pairs.chunks(2) {
+    for chunk in pairs.chunks(2).rev() {
         let key = ctx.make_dict_key(&chunk[0])?;
         ctx.dicts.put(dict_entity, key, chunk[1]);
     }
@@ -297,6 +300,32 @@ mod tests {
 
     fn test_ctx() -> Context {
         Context::new()
+    }
+
+    /// The first of a repeated key's values, as the PLRM's code for `>>`
+    /// leaves.
+    #[test]
+    fn dict_from_mark_keeps_the_first_value_of_a_key() {
+        let mut ctx = test_ctx();
+        let (a, b) = (ctx.names.intern(b"a"), ctx.names.intern(b"b"));
+        ctx.o_stack.push(PsObject::dict_mark()).unwrap();
+        for (key, value) in [(a, 1), (b, 2), (a, 3), (a, 4)] {
+            ctx.o_stack.push(PsObject::name_lit(key)).unwrap();
+            ctx.o_stack.push(PsObject::int(value)).unwrap();
+        }
+        op_dict_from_mark(&mut ctx).unwrap();
+        let PsValue::Dict(dict) = ctx.o_stack.pop().unwrap().value else {
+            panic!("expected a dictionary");
+        };
+        assert!(ctx.o_stack.is_empty());
+        assert_eq!(ctx.dicts.entry(dict).entries.len(), 2);
+        for (key, value) in [(a, 1), (b, 2)] {
+            let got = ctx
+                .dicts
+                .get(dict, &stet_core::dict::DictKey::Name(key))
+                .unwrap();
+            assert_eq!(got.as_i32(), Some(value));
+        }
     }
 
     #[test]
