@@ -897,11 +897,13 @@ fn render_glyphshow(
     let ctm = ctx.gstate.ctm;
     let (paint_type, stroke_width_dev) = get_paint_info(ctx, font_entity, &font.glyph_space, &ctm);
 
+    let (gx, gy) = glyph.place.origin(&font.glyph_space, (cur_x, cur_y));
+    let at = ctm.transform_point(gx, gy);
+    let is_text = emit_named_glyph_text(ctx, &font, font_type, glyph_name_id, at);
     if !glyph.segments.is_empty() {
-        let (gx, gy) = glyph.place.origin(&font.glyph_space, (cur_x, cur_y));
         let user_path = transform_segments(&glyph.segments, &font.glyph_space, gx, gy);
         let device_path = ctm_transform_path(&user_path, &ctm);
-        push_glyph_element(ctx, device_path, paint_type, stroke_width_dev);
+        push_glyph_outline(ctx, device_path, paint_type, stroke_width_dev, is_text);
     }
 
     let (wx, wy) = glyph.place.advance(&font.glyph_space);
@@ -953,7 +955,7 @@ struct FontInfo {
     #[allow(dead_code)]
     font_entity: EntityId,
     font_matrix: Matrix,
-    encoding_entity: EntityId,
+    encoding: ArrayRange,
     charstrings_entity: EntityId,
     subrs_entity: EntityId,
     subrs_len: u32,
@@ -1014,10 +1016,7 @@ fn get_font_info(ctx: &Context) -> Result<FontInfo, PsError> {
         .dicts
         .get(font_entity, &DictKey::Name(ctx.name_cache.n_encoding))
         .ok_or(PsError::InvalidFont)?;
-    let encoding_entity = match enc_obj.value {
-        PsValue::Array { entity, .. } => entity,
-        _ => return Err(PsError::InvalidFont),
-    };
+    let encoding = ArrayRange::of(enc_obj).ok_or(PsError::InvalidFont)?;
 
     // CharStrings
     let cs_obj = ctx
@@ -1059,7 +1058,7 @@ fn get_font_info(ctx: &Context) -> Result<FontInfo, PsError> {
     Ok(FontInfo {
         font_entity,
         font_matrix,
-        encoding_entity,
+        encoding,
         charstrings_entity,
         subrs_entity,
         subrs_len,
@@ -1198,6 +1197,30 @@ enum OutlineKind {
     },
 }
 
+/// The part of an array's storage a font's array covers: a program may give
+/// a font any array, or an interval of a longer one.
+#[derive(Clone, Copy)]
+struct ArrayRange {
+    entity: EntityId,
+    start: u32,
+    len: u32,
+}
+
+impl ArrayRange {
+    /// The range of `obj`, if it is an array.
+    fn of(obj: PsObject) -> Option<Self> {
+        match obj.value {
+            PsValue::Array { entity, start, len } => Some(Self { entity, start, len }),
+            _ => None,
+        }
+    }
+
+    /// The element at `index`, if there is one.
+    fn get(self, ctx: &Context, index: u32) -> Option<PsObject> {
+        (index < self.len).then(|| ctx.arrays.get_element(self.entity, self.start + index))
+    }
+}
+
 /// A base font whose glyphs are outlines: Type 1, Type 2 or Type 42. `show`
 /// finds a code's glyph by the name its `Encoding` gives it, and
 /// `glyphshow` by the name it is given, both through
@@ -1208,7 +1231,7 @@ struct OutlineFont {
     /// Glyph space to the font's user space: its `FontMatrix`, after a
     /// Type 42 font's units per em are scaled to one.
     glyph_space: Matrix,
-    encoding: Option<EntityId>,
+    encoding: Option<ArrayRange>,
     char_strings: Option<EntityId>,
     /// Its `Metrics` dictionary, in the glyph space its `FontMatrix` maps.
     metrics: Option<EntityId>,
@@ -1247,7 +1270,7 @@ impl OutlineFont {
                 Ok(Self {
                     entity,
                     glyph_space: info.font_matrix,
-                    encoding: Some(info.encoding_entity),
+                    encoding: Some(info.encoding),
                     char_strings: Some(info.charstrings_entity),
                     metrics: metrics_dict(ctx, entity),
                     units: 1.0,
@@ -1262,14 +1285,10 @@ impl OutlineFont {
                     .unwrap_or(1000.0);
                 let glyph_space =
                     read_font_matrix(ctx, entity).multiply(&Matrix::scale(1.0 / upm, 1.0 / upm));
-                let encoding = match ctx
+                let encoding = ctx
                     .dicts
                     .get(entity, &DictKey::Name(ctx.name_cache.n_encoding))
-                    .map(|o| o.value)
-                {
-                    Some(PsValue::Array { entity, .. }) => Some(entity),
-                    _ => None,
-                };
+                    .and_then(ArrayRange::of);
                 let glyph_directory = ctx.names.find(b"GlyphDirectory").and_then(&dict_entry);
                 Ok(Self {
                     entity,
@@ -1290,7 +1309,7 @@ impl OutlineFont {
                 Ok(Self {
                     entity,
                     glyph_space: info.font_matrix,
-                    encoding: Some(info.encoding_entity),
+                    encoding: Some(info.encoding),
                     char_strings: Some(info.charstrings_entity),
                     metrics: metrics_dict(ctx, entity),
                     units: 1.0,
@@ -1300,11 +1319,14 @@ impl OutlineFont {
         }
     }
 
-    /// The name the font's `Encoding` gives character code `code`.
+    /// The name the font's `Encoding` gives character code `code`:
+    /// `.notdef` past the end of an array shorter than 256 elements, as in
+    /// Ghostscript. `None` for an element that is not a name.
     fn encoded(&self, ctx: &Context, code: u8) -> Option<stet_core::object::NameId> {
-        match ctx.arrays.get_element(self.encoding?, code as u32).value {
-            PsValue::Name(name) => Some(name),
-            _ => None,
+        match self.encoding?.get(ctx, u32::from(code)).map(|o| o.value) {
+            Some(PsValue::Name(name)) => Some(name),
+            Some(_) => None,
+            None => Some(ctx.name_cache.n_notdef),
         }
     }
 
@@ -1718,7 +1740,7 @@ fn render_show(
 /// Extract Type 2 font info from a font dictionary.
 struct Type2Info {
     font_matrix: Matrix,
-    encoding_entity: EntityId,
+    encoding: ArrayRange,
     charstrings_entity: EntityId,
     default_width_x: f64,
     nominal_width_x: f64,
@@ -1735,10 +1757,7 @@ fn get_type2_info(ctx: &Context, font_entity: EntityId) -> Result<Type2Info, PsE
         .dicts
         .get(font_entity, &DictKey::Name(ctx.name_cache.n_encoding))
         .ok_or(PsError::InvalidFont)?;
-    let encoding_entity = match enc_obj.value {
-        PsValue::Array { entity, .. } => entity,
-        _ => return Err(PsError::InvalidFont),
-    };
+    let encoding = ArrayRange::of(enc_obj).ok_or(PsError::InvalidFont)?;
 
     // CharStrings dict
     let cs_obj = ctx
@@ -1826,7 +1845,7 @@ fn get_type2_info(ctx: &Context, font_entity: EntityId) -> Result<Type2Info, PsE
 
     Ok(Type2Info {
         font_matrix,
-        encoding_entity,
+        encoding,
         charstrings_entity,
         default_width_x,
         nominal_width_x,
@@ -5287,6 +5306,62 @@ fn emit_text_element(
     emit_text_element_with_fm(ctx, text, font_entity, font_type, device_pos, None);
 }
 
+/// Emit the Text element for the glyph `glyphshow` shows for `name` from
+/// device point `at`. It names the glyph by the code the font's `Encoding`
+/// has for it. Without one, a device that keeps copies of the fonts gets a
+/// copy with a code made up for it; for any other, no code would mean the
+/// glyph, and there is no element.
+///
+/// False when the glyph is to be drawn by its outline alone, as `.notdef` is
+/// without a code: it stands for no text, and a device that writes fonts
+/// takes a code for `.notdef` to be a free one.
+fn emit_named_glyph_text(
+    ctx: &mut Context,
+    font: &OutlineFont,
+    font_type: i32,
+    name: stet_core::object::NameId,
+    at: (f64, f64),
+) -> bool {
+    let name = font
+        .glyph_name(ctx, name)
+        .unwrap_or(ctx.name_cache.n_notdef);
+    if let Some(code) = encoding_code_for_name(ctx, font.entity, name) {
+        emit_text_element(ctx, vec![code], font.entity, font_type, Some(at));
+        return true;
+    }
+    if !ctx.device.as_ref().is_some_and(|d| d.keeps_text_fonts()) {
+        return true;
+    }
+    let notdef = ctx.name_cache.n_notdef;
+    if name == notdef {
+        return false;
+    }
+    let free: Vec<bool> = (0..=255)
+        .map(|code| font.encoded(ctx, code).is_none_or(|n| n == notdef))
+        .collect();
+    let font_name = match ctx
+        .dicts
+        .get(font.entity, &DictKey::Name(ctx.name_cache.n_font_name))
+        .map(|o| o.value)
+    {
+        Some(PsValue::Name(n)) => Some(n),
+        _ => None,
+    };
+    let (snapshot, code) =
+        ctx.font_snapshots
+            .note_shown_by_name(font.entity, font_name, name, |c| free[usize::from(c)]);
+    push_text_element(
+        ctx,
+        vec![code],
+        font.entity,
+        font_type,
+        Some(at),
+        None,
+        Some(snapshot),
+    );
+    true
+}
+
 /// Emit a Text display element with an optional pre-composed font matrix override.
 ///
 /// When `override_fm` is Some, it is used instead of reading FontMatrix from the font dict.
@@ -5299,6 +5374,28 @@ fn emit_text_element_with_fm(
     font_type: i32,
     device_pos: Option<(f64, f64)>,
     override_fm: Option<Matrix>,
+) {
+    push_text_element(
+        ctx,
+        text,
+        font_entity,
+        font_type,
+        device_pos,
+        override_fm,
+        None,
+    );
+}
+
+/// [`emit_text_element_with_fm`], whose text is in the codes of the font copy
+/// `snapshot`, if one is given, rather than in the font's own.
+fn push_text_element(
+    ctx: &mut Context,
+    text: Vec<u8>,
+    font_entity: EntityId,
+    font_type: i32,
+    device_pos: Option<(f64, f64)>,
+    override_fm: Option<Matrix>,
+    snapshot: Option<u32>,
 ) {
     // Extract FontName — for Type 0, try CIDFont descendant's name
     let font_name = get_font_name_for_text(ctx, font_entity, font_type);
@@ -5351,11 +5448,12 @@ fn emit_text_element_with_fm(
 
     // A device that reads the font after the page is sent (PDF output) gets
     // a copy taken before any `restore` can reclaim or revert it.
-    let font_snapshot = ctx
-        .device
-        .as_ref()
-        .is_some_and(|d| d.keeps_text_fonts())
-        .then(|| ctx.font_snapshots.note_shown(font_entity));
+    let font_snapshot = snapshot.or_else(|| {
+        ctx.device
+            .as_ref()
+            .is_some_and(|d| d.keeps_text_fonts())
+            .then(|| ctx.font_snapshots.note_shown(font_entity))
+    });
 
     let params = TextParams {
         text,
@@ -5388,11 +5486,24 @@ fn emit_text_element_with_fm(
     });
 }
 
+/// Push the outline of a glyph a Text element names.
 fn push_glyph_element(
     ctx: &mut Context,
     device_path: PsPath,
     paint_type: i32,
     stroke_width_device: f64,
+) {
+    push_glyph_outline(ctx, device_path, paint_type, stroke_width_device, true);
+}
+
+/// Push a glyph's outline, `is_text` when a Text element names the glyph: a
+/// device that writes text leaves such an outline out.
+fn push_glyph_outline(
+    ctx: &mut Context,
+    device_path: PsPath,
+    paint_type: i32,
+    stroke_width_device: f64,
+    is_text: bool,
 ) {
     // A glyph painted with a pattern is the pattern seen through its outline.
     if paint_type != 2 && ctx.gstate.current_pattern.is_some() {
@@ -5416,7 +5527,7 @@ fn push_glyph_element(
             },
             ctm: Matrix::identity(),
             stroke_adjust: false,
-            is_text_glyph: true,
+            is_text_glyph: is_text,
             overprint: paint.overprint,
             overprint_mode: paint.overprint_mode,
             opm_paired: paint.opm_paired,
@@ -5441,7 +5552,7 @@ fn push_glyph_element(
             color: paint.color,
             ctm: Matrix::identity(),
             fill_rule: FillRule::NonZeroWinding,
-            is_text_glyph: true,
+            is_text_glyph: is_text,
             overprint: paint.overprint,
             overprint_mode: paint.overprint_mode,
             opm_paired: paint.opm_paired,

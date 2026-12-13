@@ -490,3 +490,41 @@ fn a_changed_font_shares_its_unchanged_parts() {
         }
     }
 }
+
+/// A glyph shown by name that the `Encoding` has no code for: its text names
+/// a copy whose `Encoding` has one. The glyph keeps the code, and an
+/// unchanged font its copy, from page to page.
+#[test]
+fn a_glyph_without_a_code_is_given_one() {
+    let (mut c, pages) = ctx(true);
+    run(
+        &mut c,
+        "/F /Times-Roman findfont 12 scalefont def\n\
+         F setfont 72 72 moveto /A glyphshow\n\
+         3 { save F setfont 72 72 moveto /Aacute glyphshow /Aacute glyphshow showpage restore }\n\
+         repeat\n\
+         F setfont 72 72 moveto /Aacute glyphshow /zcaron glyphshow showpage\n",
+    );
+    let texts = texts(&pages);
+    assert_eq!(texts.len(), 9);
+    assert_eq!(texts[0].text, b"A");
+    let fonts = c.font_snapshots.resolve(&c);
+    let copies: Vec<_> = texts
+        .iter()
+        .map(|t| &fonts.font(t.font_snapshot.unwrap()).unwrap().root)
+        .collect();
+    let named = |i: usize| {
+        let encoding = get(&c, copies[i], "Encoding").and_then(Frozen::as_array);
+        encoding.unwrap()[usize::from(texts[i].text[0])].as_name()
+    };
+    let own = get(&c, copies[0], "Encoding").and_then(Frozen::as_array);
+    let notdef = c.names.find(b".notdef");
+    for (i, text) in texts.iter().enumerate().skip(1) {
+        let glyph = if i == 8 { &b"zcaron"[..] } else { b"Aacute" };
+        assert_eq!(named(i), c.names.find(glyph), "{i}");
+        // The code is one the font's own `Encoding` leaves free.
+        assert_eq!(own.unwrap()[usize::from(text.text[0])].as_name(), notdef);
+        assert_eq!(text.text == texts[1].text, i != 8, "{i}");
+    }
+    assert!(copies[1..7].iter().all(|copy| Arc::ptr_eq(copy, copies[1])));
+}

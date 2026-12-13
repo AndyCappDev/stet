@@ -167,3 +167,20 @@ fn a_type42_glyph_directory_serves_every_operator() {
         vec![25.0]
     );
 }
+
+/// An `Encoding` may be shorter than 256 elements, or an interval of a
+/// longer array. stet read it from the start of the array's storage and past
+/// its end, which stopped the interpreter. A code past the end shows
+/// `.notdef`, as in Ghostscript.
+#[test]
+fn an_encoding_is_read_within_its_own_elements() {
+    passes(
+        "/as { /Helvetica findfont dup length dict copy dup /FID undef\n\
+           dup 3 -1 roll /Encoding exch put /X exch definefont 1000 scalefont setfont } def\n\
+         /width { stringwidth pop } def\n\
+         [/.notdef /A] as (\\001) width 667 near (\\005\\377) width 556 near\n\
+         0 0 moveto (\\005\\001) show currentpoint pop 945 near\n\
+         [300 { /space } repeat] dup 11 /A put 10 256 getinterval as\n\
+         (\\001) width 667 near (\\013) width 278 near",
+    );
+}

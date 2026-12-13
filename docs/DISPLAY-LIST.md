@@ -44,7 +44,7 @@ through the CTM). `FillParams` carries:
 | `transfer` | `TransferState` | Transfer function in force, applied by the renderer to the final RGB (see "Print Production State") |
 | `halftone` | `HalftoneState` | Halftone screen parameters |
 | `bg_ucr` | `BgUcrState` | Black generation / undercolor removal tables |
-| `is_text_glyph` | `bool` | True when this fill is a glyph from a show operator |
+| `is_text_glyph` | `bool` | True when this fill is a glyph from a show operator. Its `Text` element names the glyph, except one `glyphshow` shows that has no code in its font, when the output device keeps no font copies. A `.notdef` without a code, drawn for a device that does, is false |
 | `alpha` | `f64` | Fill opacity (0.0–1.0) |
 | `blend_mode` | `u8` | PDF blend mode |
 
@@ -173,7 +173,7 @@ the rasterizer (which renders text via Fill elements with glyph outlines).
 | `text` | `Vec<u8>` | Character bytes (or 2-byte CIDs for Type 0) |
 | `start_x`, `start_y` | `f64` | Device-space position |
 | `font_entity` | `u32` | The interpreter's id for the font dictionary. Valid only while the font lives: a `restore` can reclaim it and a later font reuse the id |
-| `font_snapshot` | `Option<u32>` | The font as it stood when shown: an index into the interpreter's font copies (`Context::font_snapshots`, see `stet_core::font_snapshot`), kept while the output device asks for them (`OutputDevice::keeps_text_fonts`, PDF output). `None` otherwise |
+| `font_snapshot` | `Option<u32>` | The font as it stood when shown: an index into the interpreter's font copies (`Context::font_snapshots`, see `stet_core::font_snapshot`), kept while the output device asks for them (`OutputDevice::keeps_text_fonts`, PDF output). `text` is in the codes of this copy's `Encoding`, which are not the font's own for a glyph `glyphshow` shows that has no code there. `None` otherwise |
 | `font_name` | `Vec<u8>` | Font name bytes (e.g., `b"Times-Roman"`) |
 | `font_type` | `i32` | 0 (composite), 1 (Type 1), 2 (CFF), 3 (Type 3), 42 (TrueType) |
 | `font_size` | `f64` | Effective device-space font size |

@@ -28,6 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **PDF output keeps the glyphs `glyphshow` shows.** They were missing
+  from every page that also had text from `show`, as were the glyphs a
+  CMap picks by name in a base font. They are now text, which can be
+  selected and searched, whether or not the font's `Encoding` names them.
+- **PDF output keeps every glyph of a CFF font that a job re-encodes in
+  parts.** The codes of all but the first encoding were lost.
+- **A font's `Encoding` may have fewer than 256 elements.** A code past
+  its end crashed the interpreter, or showed a glyph from whatever array
+  came next; it now shows `.notdef`, as in Ghostscript. An `Encoding`
+  made with `getinterval` is read from its own first element.
 - **A font's `Metrics` is read as the PLRM defines it** (5.9.2). A
   two-number entry is the left side bearing and the width, and a
   four-number one the two as vectors; stet took the side bearing for the

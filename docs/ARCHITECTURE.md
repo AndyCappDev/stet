@@ -212,7 +212,9 @@ when the output device reads fonts after the page is sent
 elements outlive the restore, and the restore may reclaim their fonts or
 revert glyphs a page added to them (PLRM 3e §5.9.2), so `Text` names its
 font by copy (`TextParams::font_snapshot`), not only by the `EntityId` a
-later object may reuse.
+later object may reuse. A glyph `glyphshow` shows that has no code in its
+font's `Encoding` is given one: its `Text` names a copy with an `Encoding`
+of such made-up codes (`FontSnapshots::note_shown_by_name`).
 
 Truncation is sound because `check_invalidrestore` refuses any `restore`
 that would strand a reachable composite created after the save, and

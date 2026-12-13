@@ -33,6 +33,11 @@
 //! compares it against its previous copy and reuses every part that has not
 //! changed, so a font shown on every page of a document that brackets each
 //! page with `save`/`restore` is stored once.
+//!
+//! `glyphshow` shows a glyph by name, and a `Text` element names its glyphs
+//! by character code. For a glyph the font's `Encoding` has no code for,
+//! [`FontSnapshots::note_shown_by_name`] makes up a code, and an instance
+//! whose copy has an `Encoding` of such codes in place of the font's own.
 
 use std::sync::Arc;
 
@@ -249,6 +254,17 @@ pub struct FontSnapshots {
     /// Each font dictionary's latest copy, which the next copy of it shares
     /// unchanged parts with.
     last: FxHashMap<EntityId, Arc<FrozenDict>>,
+    /// The codes made up for glyphs shown by name, in as many encodings as
+    /// they need. They are kept by `FontName` and through every `restore`,
+    /// so that one glyph has one code in all sizes of a font and on every
+    /// page, and the copies can share a PDF font.
+    named: FxHashMap<Option<NameId>, Vec<MadeUpEncoding>>,
+    /// The instances with a made-up encoding shown since the last
+    /// `restore`, by font dictionary and encoding.
+    live_named: FxHashMap<(EntityId, EncodingId), u32>,
+    /// For each of those, the latest copy of the font and the copy with the
+    /// made-up encoding made from it, to use again while both hold.
+    last_named: FxHashMap<(EntityId, EncodingId), [Arc<FrozenDict>; 2]>,
     /// CIDFont glyph metrics from `Metrics` / `Metrics2` / `CDevProc`
     /// ([`Context::cid_glyph_metrics`]), by copied CIDFont and CID.
     cid_metrics: FxHashMap<(ByPtr, u32), CidGlyphMetrics>,
@@ -257,7 +273,17 @@ pub struct FontSnapshots {
 struct Instance {
     entity: EntityId,
     root: Option<Arc<FrozenDict>>,
+    /// The encoding its copy has in place of the font's own, if one was
+    /// made up for it.
+    encoding: Option<EncodingId>,
 }
+
+/// The glyph name each code has in an encoding [`FontSnapshots`] made up.
+struct MadeUpEncoding([Option<NameId>; 256]);
+
+/// A [`MadeUpEncoding`]: its font's `FontName`, and its place among that
+/// name's.
+type EncodingId = (Option<NameId>, usize);
 
 impl FontSnapshots {
     /// The instance for text being shown with the font dictionary `font`,
@@ -270,22 +296,110 @@ impl FontSnapshots {
         self.instances.push(Instance {
             entity: font,
             root: None,
+            encoding: None,
         });
         self.live.insert(font, id);
         id
+    }
+
+    /// The instance and character code for `glyph` being shown by name with
+    /// the font dictionary `font`, whose `FontName` is `font_name` and whose
+    /// `Encoding` does not name it. `is_free` tells whether that `Encoding`
+    /// names no glyph at a code: such codes are used while there are any, so
+    /// that a device can put the made-up codes and the font's own in one
+    /// font.
+    pub fn note_shown_by_name(
+        &mut self,
+        font: EntityId,
+        font_name: Option<NameId>,
+        glyph: NameId,
+        is_free: impl Fn(u8) -> bool,
+    ) -> (u32, u8) {
+        let encodings = self.named.entry(font_name).or_default();
+        let known = encodings.iter().enumerate().find_map(|(i, encoding)| {
+            let code = encoding.0.iter().position(|&n| n == Some(glyph))?;
+            Some((i, code))
+        });
+        let (index, code) = known.unwrap_or_else(|| {
+            // Printable codes first.
+            let vacant = |encoding: &MadeUpEncoding, any: bool| {
+                (33..=255)
+                    .chain(0..=32)
+                    .find(|&c| encoding.0[usize::from(c)].is_none() && (any || is_free(c)))
+                    .map(usize::from)
+            };
+            let place = [false, true].into_iter().find_map(|any| {
+                let mut all = encodings.iter().enumerate();
+                all.find_map(|(i, encoding)| Some((i, vacant(encoding, any)?)))
+            });
+            let (index, code) = place.unwrap_or_else(|| {
+                let encoding = MadeUpEncoding([None; 256]);
+                let code = vacant(&encoding, false).unwrap_or(33);
+                encodings.push(encoding);
+                (encodings.len() - 1, code)
+            });
+            encodings[index].0[code] = Some(glyph);
+            (index, code)
+        });
+        let encoding = (font_name, index);
+        let next = u32::try_from(self.instances.len()).expect("fewer than 2^32 font instances");
+        let id = *self.live_named.entry((font, encoding)).or_insert(next);
+        if id == next {
+            self.instances.push(Instance {
+                entity: font,
+                root: None,
+                encoding: Some(encoding),
+            });
+        }
+        (id, code as u8)
+    }
+
+    /// The copy `font` of the font dictionary `entity`, with the made-up
+    /// encoding `id` in place of its own.
+    fn encoded(
+        &self,
+        ctx: &Context,
+        entity: EntityId,
+        font: &Arc<FrozenDict>,
+        id: EncodingId,
+    ) -> Arc<FrozenDict> {
+        let Some(MadeUpEncoding(names)) = self.named.get(&id.0).and_then(|all| all.get(id.1))
+        else {
+            return font.clone();
+        };
+        let key = DictKey::Name(ctx.name_cache.n_encoding);
+        if let Some([from, copy]) = self.last_named.get(&(entity, id))
+            && Arc::ptr_eq(from, font)
+            && let Some(Frozen::Array(had)) = copy.get(&key)
+            && had.iter().map(Frozen::as_name).eq(names.iter().copied())
+        {
+            return copy.clone();
+        }
+        let names = names.iter().map(|n| n.map_or(Frozen::Null, Frozen::Name));
+        let mut entries = font.entries.clone();
+        entries.insert(key, Frozen::Array(names.collect()));
+        Arc::new(FrozenDict { entries })
     }
 
     /// Freeze every instance shown since the last `restore`, and close them:
     /// text shown afterwards opens new ones. `restore` calls this before it
     /// changes the VM.
     pub fn freeze_live(&mut self, ctx: &Context) {
-        if self.live.is_empty() {
+        if self.live.is_empty() && self.live_named.is_empty() {
             return;
         }
         let mut freezer = Freezer::new(ctx);
         for (entity, id) in self.live.drain() {
             let root = freezer.font(entity, self.last.get(&entity));
             self.last.insert(entity, root.clone());
+            self.instances[id as usize].root = Some(root);
+        }
+        for ((entity, encoding), id) in std::mem::take(&mut self.live_named) {
+            let font = freezer.font(entity, self.last.get(&entity));
+            self.last.insert(entity, font.clone());
+            let root = self.encoded(ctx, entity, &font, encoding);
+            self.last_named
+                .insert((entity, encoding), [font, root.clone()]);
             self.instances[id as usize].root = Some(root);
         }
         freezer.copy_metrics(&mut self.cid_metrics);
@@ -308,7 +422,13 @@ impl FontSnapshots {
                 entity: instance.entity,
                 root: match &instance.root {
                     Some(root) => root.clone(),
-                    None => freezer.font(instance.entity, self.last.get(&instance.entity)),
+                    None => {
+                        let font = freezer.font(instance.entity, self.last.get(&instance.entity));
+                        match instance.encoding {
+                            Some(id) => self.encoded(ctx, instance.entity, &font, id),
+                            None => font,
+                        }
+                    }
                 },
             })
             .collect();

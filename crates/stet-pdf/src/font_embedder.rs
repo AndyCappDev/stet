@@ -1167,8 +1167,12 @@ fn build_type2_font(writer: &mut PdfWriter, usage: &FontUsage, fonts: &FontData)
     let font = usage.root.as_deref()?;
     let font_name_str = String::from_utf8_lossy(&usage.font_name);
 
-    // Get encoding array
-    let encoding = encoding_of(fonts, font);
+    // Every instance's encoding: the resource draws with them all.
+    let encodings: Vec<Option<&[Frozen]>> = usage
+        .all_fonts
+        .iter()
+        .map(|instance| encoding_of(fonts, instance))
+        .collect();
 
     // Determine FirstChar/LastChar from used codes
     let mut first_char: u16 = 255;
@@ -1185,7 +1189,7 @@ fn build_type2_font(writer: &mut PdfWriter, usage: &FontUsage, fonts: &FontData)
     }
 
     // Widths for every code in FirstChar..LastChar, not just the used ones.
-    let widths = type2_widths(fonts, font, first_char..=last_char);
+    let widths = type2_widths(fonts, font, &encodings, first_char..=last_char);
 
     // Build Widths array
     let widths_array: Vec<PdfObj> = (first_char..=last_char)
@@ -1193,7 +1197,7 @@ fn build_type2_font(writer: &mut PdfWriter, usage: &FontUsage, fonts: &FontData)
         .collect();
 
     // Build ToUnicode CMap
-    let tounicode_map = build_tounicode_map(fonts, encoding, &usage.used_codes);
+    let tounicode_map = build_tounicode_map_multi(fonts, &encodings, &usage.used_codes);
     let tounicode_ref = if !tounicode_map.is_empty() {
         let cmap_data = generate_tounicode_cmap(&tounicode_map, &font_name_str);
         Some(writer.add_stream(Vec::new(), &cmap_data, true))
@@ -1202,7 +1206,7 @@ fn build_type2_font(writer: &mut PdfWriter, usage: &FontUsage, fonts: &FontData)
     };
 
     // Build Encoding with Differences
-    let encoding_obj = build_encoding_differences(fonts, encoding, first_char, last_char);
+    let encoding_obj = build_encoding_differences_multi(fonts, &encodings, first_char, last_char);
 
     // Embed raw CFF binary as FontFile3 with Subtype Type1C
     let font_file3_ref = fonts
@@ -1260,34 +1264,6 @@ fn get_decrypted_subrs(
             _ => Vec::new(),
         })
         .collect()
-}
-
-/// Build the ToUnicode map: char_code → Unicode string.
-pub fn build_tounicode_map(
-    fonts: &FontData,
-    encoding: Option<&[Frozen]>,
-    used_codes: &HashSet<u16>,
-) -> HashMap<u16, u16> {
-    let mut map = HashMap::new();
-    let Some(enc) = encoding else {
-        return map;
-    };
-
-    for &code in used_codes {
-        if code > 255 {
-            continue;
-        }
-        if let Some(id) = glyph_at(enc, code) {
-            let name_bytes = fonts.name(id);
-            if let Ok(name_str) = std::str::from_utf8(name_bytes)
-                && name_str != ".notdef"
-                && let Some(unicode) = unicode_mapping::glyph_name_to_unicode(name_str)
-            {
-                map.insert(code, unicode);
-            }
-        }
-    }
-    map
 }
 
 /// Build a merged ToUnicode map from multiple encoding entities.
@@ -1380,20 +1356,6 @@ pub fn build_tounicode_for_fallback(
     let font_name_str = String::from_utf8_lossy(&usage.font_name);
     let cmap_data = generate_tounicode_cmap(&tounicode_map, &font_name_str);
     Some(writer.add_stream(Vec::new(), &cmap_data, true))
-}
-
-/// Build a PDF Encoding dict with /Differences from the PS font's encoding array.
-///
-/// The Differences array tells the PDF viewer which glyph name maps to each
-/// character code, overriding the base encoding. This is essential for fonts
-/// with custom encodings (e.g., bullet at code 170 instead of ª).
-fn build_encoding_differences(
-    fonts: &FontData,
-    encoding: Option<&[Frozen]>,
-    first_char: u16,
-    last_char: u16,
-) -> Option<PdfObj> {
-    build_encoding_differences_multi(fonts, &[encoding], first_char, last_char)
 }
 
 /// Build a PDF Encoding dict merging glyph names from multiple encodings.
@@ -2619,7 +2581,14 @@ pub fn glyph_widths(usage: &FontUsage, fonts: &FontData) -> (HashMap<u16, i32>, 
     let codes = usage.used_codes.iter().copied();
     let widths = match usage.font_type {
         1 => type1_widths(&Type1Glyphs::new(usage, fonts), usage, fonts, codes),
-        2 => type2_widths(fonts, font, codes),
+        2 => {
+            let encodings: Vec<_> = usage
+                .all_fonts
+                .iter()
+                .map(|instance| encoding_of(fonts, instance))
+                .collect();
+            type2_widths(fonts, font, &encodings, codes)
+        }
         0 | 42 => match get_cidfont_descendant(fonts, font) {
             Some(cidfont) => {
                 if concatenate_sfnts(fonts, cidfont).is_none()
@@ -2651,13 +2620,14 @@ pub fn glyph_widths(usage: &FontUsage, fonts: &FontData) -> (HashMap<u16, i32>, 
     (widths, None)
 }
 
-/// The widths of a Type 2 (CFF) font's `codes`, by its Type 2 charstrings.
+/// The widths of a Type 2 (CFF) font's `codes`, by its Type 2 charstrings:
+/// the glyph the first of `encodings` to name one puts at each code.
 fn type2_widths(
     fonts: &FontData,
     font: &FrozenDict,
+    encodings: &[Option<&[Frozen]>],
     codes: impl IntoIterator<Item = u16>,
 ) -> HashMap<u16, i32> {
-    let encoding = encoding_of(fonts, font);
     let charstrings = dict_of(fonts, font, b"CharStrings");
     let private = dict_of(fonts, font, b"Private");
 
@@ -2685,15 +2655,23 @@ fn type2_widths(
         .unwrap_or_default();
 
     let mut widths: HashMap<u16, i32> = HashMap::new();
-    if let (Some(enc), Some(cs)) = (encoding, charstrings) {
+    if let Some(cs) = charstrings {
         for code in codes {
             if code > 255 {
                 continue;
             }
-            let Some(glyph_name_id) = glyph_at(enc, code) else {
+            let mut names = encodings
+                .iter()
+                .flatten()
+                .filter_map(|enc| glyph_at(enc, code));
+            let Some(name) = names
+                .clone()
+                .find(|&n| fonts.name(n) != b".notdef")
+                .or_else(|| names.next())
+            else {
                 continue;
             };
-            let Some(cs_bytes) = charstring(cs, glyph_name_id) else {
+            let Some(cs_bytes) = charstring(cs, name) else {
                 continue;
             };
             if let Ok(result) = type2_charstring::execute_type2_charstring(
