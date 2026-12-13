@@ -9,6 +9,7 @@
 
 use std::io::Write as IoWrite;
 
+use stet_fonts::geometry::Matrix;
 use stet_graphics::device::TextParams;
 
 use crate::content_stream::fmt_num;
@@ -26,19 +27,20 @@ pub fn emit_text_batch(
     font_tracker: &FontTracker,
     colored: bool,
 ) {
-    if batch.is_empty() {
+    // Text of no size draws nothing, and a PDF text matrix must not be
+    // singular.
+    let batch: Vec<PlacedText> = batch
+        .iter()
+        .filter(|params| params.font_size.abs() >= 0.001)
+        .map(|params| PlacedText::new(params, font_tracker))
+        .collect();
+    let Some(first) = batch.first() else {
         return;
-    }
-
-    let first = batch[0];
-    let font = font_tracker.font_id(first);
+    };
+    let font = font_tracker.font_id(first.params);
     let Some(pdf_font_name) = font_tracker.get_pdf_name(font) else {
         return;
     };
-
-    if first.font_size.abs() < 0.001 {
-        return;
-    }
 
     let has_widths = font_tracker.has_widths(font);
     // Runs join along the horizontal advance, which vertical text does not
@@ -58,8 +60,11 @@ pub fn emit_text_batch(
 
     let mut i = 0;
     while i < batch.len() {
-        let text_obj = batch[i];
-        let (tm_a, tm_b, tm_c, tm_d) = compute_text_matrix(text_obj);
+        let PlacedText {
+            params: text_obj,
+            matrix: (tm_a, tm_b, tm_c, tm_d),
+            origin: (x, y),
+        } = batch[i];
 
         // Collect consecutive entries on the same baseline for TJ
         let mut run: Vec<usize> = vec![i];
@@ -70,7 +75,7 @@ pub fn emit_text_batch(
 
             let mut j = i + 1;
             while j < batch.len() {
-                let next = batch[j];
+                let next = batch[j].params;
 
                 // Must have same color
                 if color_key(&next.color, next.paint_type)
@@ -80,16 +85,15 @@ pub fn emit_text_batch(
                 }
 
                 // Must have same Tm orientation (2×2 submatrix)
-                let (ntm_a, ntm_b, ntm_c, ntm_d) = compute_text_matrix(next);
+                let (ntm_a, ntm_b, ntm_c, ntm_d) = batch[j].matrix;
                 if TmKey::new(ntm_a, ntm_b, ntm_c, ntm_d) != tm_key {
                     break;
                 }
 
                 // Check perpendicular distance from baseline
                 let prev_idx = *run.last().unwrap();
-                let prev = batch[prev_idx];
-                let ndx = next.start_x - prev.start_x;
-                let ndy = next.start_y - prev.start_y;
+                let prev = batch[prev_idx].params;
+                let (ndx, ndy) = batch[prev_idx].to(&batch[j]);
 
                 if adv_len_sq > 1e-10 {
                     let adv_len = adv_len_sq.sqrt();
@@ -137,15 +141,7 @@ pub fn emit_text_batch(
         }
 
         // Emit Tm for first text in run
-        emit_tm(
-            buf,
-            tm_a,
-            tm_b,
-            tm_c,
-            tm_d,
-            text_obj.start_x,
-            text_obj.start_y,
-        );
+        emit_tm(buf, tm_a, tm_b, tm_c, tm_d, x, y);
 
         if run.len() == 1 {
             // Single entry — simple Tj
@@ -157,13 +153,12 @@ pub fn emit_text_batch(
             let mut tj_parts: Vec<TjPart> = Vec::new();
 
             for (k, &run_idx) in run.iter().enumerate() {
-                let tobj = batch[run_idx];
+                let tobj = batch[run_idx].params;
 
                 if k > 0 {
                     let prev_idx = run[k - 1];
-                    let prev = batch[prev_idx];
-                    let dx = tobj.start_x - prev.start_x;
-                    let dy = tobj.start_y - prev.start_y;
+                    let prev = batch[prev_idx].params;
+                    let (dx, dy) = batch[prev_idx].to(&batch[run_idx]);
 
                     let mut can_kern = false;
                     if adv_len_sq > 1e-10 {
@@ -191,7 +186,8 @@ pub fn emit_text_batch(
                             emit_tj_array(buf, &tj_parts);
                             tj_parts.clear();
                         }
-                        emit_tm(buf, tm_a, tm_b, tm_c, tm_d, tobj.start_x, tobj.start_y);
+                        let (x, y) = batch[run_idx].origin;
+                        emit_tm(buf, tm_a, tm_b, tm_c, tm_d, x, y);
                     }
                 }
 
@@ -206,6 +202,11 @@ pub fn emit_text_batch(
         i = *run.last().unwrap() + 1;
     }
 
+    // The rendering mode outlasts the text object: left at stroke, it would
+    // outline the next one's text.
+    if last_paint_type == 2 {
+        buf.extend(b"0 Tr\n");
+    }
     buf.extend(b"ET\n");
 }
 
@@ -303,10 +304,46 @@ fn color_key(c: &stet_graphics::color::DeviceColor, paint_type: i32) -> ColorKey
     }
 }
 
-/// Compute the 2×2 text matrix submatrix from a TextParams.
-fn compute_text_matrix(params: &TextParams) -> (f64, f64, f64, f64) {
+/// A Text element and the text matrix it is shown with.
+struct PlacedText<'a> {
+    params: &'a TextParams,
+    /// The matrix's 2×2 part.
+    matrix: (f64, f64, f64, f64),
+    /// Its translation: where the first glyph's origin falls, the element's
+    /// start moved by the font matrix's translation.
+    origin: (f64, f64),
+}
+
+impl<'a> PlacedText<'a> {
+    fn new(params: &'a TextParams, font_tracker: &FontTracker) -> Self {
+        let mut fm = params.font_matrix;
+        if let Some(placement) = font_tracker.placement(font_tracker.font_id(params)) {
+            let [a, b, c, d, tx, ty] = fm;
+            fm = Matrix::new(a, b, c, d, tx, ty)
+                .multiply(placement)
+                .to_array();
+        }
+        let ctm = params.ctm;
+        Self {
+            params,
+            matrix: compute_text_matrix(params, fm),
+            origin: (
+                params.start_x + fm[4] * ctm[0] + fm[5] * ctm[2],
+                params.start_y + fm[4] * ctm[1] + fm[5] * ctm[3],
+            ),
+        }
+    }
+
+    /// From this text's origin to `next`'s.
+    fn to(&self, next: &Self) -> (f64, f64) {
+        (next.origin.0 - self.origin.0, next.origin.1 - self.origin.1)
+    }
+}
+
+/// Compute the 2×2 text matrix submatrix of text shown through font matrix
+/// `fm`.
+fn compute_text_matrix(params: &TextParams, fm: [f64; 6]) -> (f64, f64, f64, f64) {
     let ctm = params.ctm;
-    let fm = params.font_matrix;
 
     if fm[0] != 0.0 || fm[1] != 0.0 || fm[2] != 0.0 || fm[3] != 0.0 {
         (

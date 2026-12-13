@@ -179,7 +179,7 @@ the rasterizer (which renders text via Fill elements with glyph outlines).
 | `font_size` | `f64` | Effective device-space font size |
 | `color` | `DeviceColor` | Text color |
 | `ctm` | `[f64; 6]` | CTM at render time |
-| `font_matrix` | `[f64; 6]` | User-space font matrix |
+| `font_matrix` | `[f64; 6]` | Font matrix, glyph space to user space: linear part scaled to point units (a 1-unit em), translation in user space. For a Type 0 font, its own — the CIDFont's applies before it |
 | `paint_type` | `i32` | 0 = filled, 2 = stroked |
 | `stroke_width` | `f64` | Device-space stroke width for PaintType 2 |
 | `spot_color` | `Option<SpotColor>` | Separation/DeviceN text color |

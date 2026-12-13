@@ -39,6 +39,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   5.11.4), which `composefont` now applies to that font as `makefont`
   would, its advance widths with it; stet kept the matrix and did nothing
   with it. `usecmap` carries a CMap's matrices to the one built on it.
+- **PDF output places text by the whole font matrix.** Text turned by 90
+  degrees by its font's matrix, as `[0 12 -12 0 0 0] makefont` does, was
+  left out of the PDF, and a font matrix's translation was ignored. Fonts
+  made from one CIDFont with different matrices all drew with the first
+  one's. `TextParams::font_matrix` now has its translation in user space,
+  where it was multiplied by 1000 for Type 1, 2 and 3 fonts, and
+  `TextParams::font_size` is no longer 0 for turned text or negative for
+  mirrored text. An outlined font (`PaintType` 2) turned by its matrix is
+  stroked at its `StrokeWidth`, not at zero, and what follows outlined
+  text in a PDF is no longer outlined with it, nor stroked at its width.
 - **A Type 0 CIDFont without subroutines draws when it says so with
   zeros.** `/SubrCount 0` with `/SDBytes 0` raised `invalidfont`.
 - **`glyphshow` by name on TrueType fonts, and `.notdef` for a missing

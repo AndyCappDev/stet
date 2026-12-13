@@ -3,11 +3,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 //! Fonts whose matrix does more than scale: `makefont`'s order of
-//! transformations, and a CMap's `usematrix`.
+//! transformations, and a CMap's `usematrix`, on the page and in PDF output.
 //!
 //! `makefont` applied its matrix before the font's own, not after it (PLRM
 //! `makefont`), so a translation came out a thousandth of its size and a
-//! slanted font stretched wrongly. `usematrix` did nothing. The numbers here are
+//! slanted font stretched wrongly. `usematrix` did nothing. And PDF output
+//! dropped text turned by 90 degrees, ignored a translation, and drew every
+//! instance of a CIDFont with the first one's matrix. The numbers here are
 //! Ghostscript's.
 
 mod common;
@@ -114,6 +116,32 @@ fn shown(body: &str) -> Vec<[f64; 4]> {
     boxes(pages[0].display_list.elements().iter())
 }
 
+/// Checks that the PDF `body` makes draws the glyphs the interpreter does,
+/// to a tenth of a point or so, and returns them.
+#[cfg(feature = "pdf-output")]
+fn same_in_pdf(body: &str) -> Vec<[f64; 4]> {
+    let expected = shown(body);
+    let pdf = Interpreter::builder()
+        .suppress_output()
+        .build()
+        .render_to_pdf(&job(body), 72.0)
+        .expect("writes a PDF");
+    let doc = stet_pdf_reader::PdfDocument::from_bytes(&pdf).expect("reads back");
+    let drawn = boxes(doc.render_page(0, 72.0).expect("renders").elements().iter());
+    assert_eq!(
+        expected.len(),
+        drawn.len(),
+        "PS {expected:?}\nPDF {drawn:?}"
+    );
+    for (a, b) in expected.iter().zip(&drawn) {
+        assert!(
+            a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.15),
+            "PS {expected:?}\nPDF {drawn:?}"
+        );
+    }
+    expected
+}
+
 /// `makefont`'s matrix applies after the font's own: its translation is in
 /// the space the font is shown in, `scalefont` scales an earlier one, and it
 /// stretches a slanted font along the axes, not along the slant.
@@ -210,4 +238,77 @@ fn a_bad_usematrix_fails_composefont() {
          /Name { 1 beginusematrix /x endusematrix } cmap\n\
          { /F /Name compose } error /typecheck ne { 1 0 div } if clear",
     );
+}
+
+/// PDF output turns, slants and moves text as the page does: Type 42, with
+/// strings on one baseline whose fonts lift them differently.
+#[cfg(feature = "pdf-output")]
+#[test]
+fn pdf_output_follows_a_font_matrix() {
+    let drawn = same_in_pdf(
+        "/TT [0 20 -20 0 0 0] selectfont 100 100 moveto (AB) show\n\
+         /TT [20 0 6 20 3 5] selectfont 150 100 moveto (AB) show\n\
+         /TT [-20 0 0 20 0 0] selectfont 250 100 moveto (AB) show\n\
+         /TT [10 0 0 10 0 0] selectfont 100 200 moveto (A) show\n\
+         /TT [10 0 0 10 0 4] selectfont (B) show\n\
+         /TT [10 0 0 10 0 0] selectfont (A) show",
+    );
+    assert_eq!(drawn[0], [80.0, 100.0, 100.0, 120.0]);
+    assert_eq!(drawn[7], [110.0, 204.0, 115.0, 214.0]);
+}
+
+/// Outlined text leaves nothing behind in a PDF: the text after it is
+/// filled, and a line after it has its own width. Turned by its font's
+/// matrix, it is stroked as wide as upright.
+#[cfg(feature = "pdf-output")]
+#[test]
+fn pdf_output_outlines_only_outlined_text() {
+    let body = "/TO /TT findfont dup length 2 add dict begin\n\
+           { 1 index /FID eq { pop pop } { def } ifelse } forall\n\
+           /FontName /TO def /PaintType 2 def /StrokeWidth .1 def\n\
+           currentdict end definefont pop\n\
+         3 setlinewidth 10 10 moveto 90 10 lineto stroke\n\
+         /TO [20 0 0 20 0 0] selectfont 100 100 moveto (A) show\n\
+         /TO [0 20 -20 0 0 0] selectfont 200 100 moveto (A) show\n\
+         /TT [20 0 0 20 0 0] selectfont 250 100 moveto (A) show\n\
+         10 20 moveto 90 20 lineto stroke";
+    let pdf = Interpreter::builder()
+        .suppress_output()
+        .build()
+        .render_to_pdf(&job(body), 72.0)
+        .expect("writes a PDF");
+    let doc = stet_pdf_reader::PdfDocument::from_bytes(&pdf).expect("reads back");
+    let page = doc.render_page(0, 72.0).expect("renders");
+    let painted: Vec<Option<f64>> = page
+        .elements()
+        .iter()
+        .filter_map(|e| match e {
+            DisplayElement::Fill { .. } => Some(None),
+            DisplayElement::Stroke { params, .. } => {
+                let (x, y) = params.ctm.transform_delta(params.line_width, 0.0);
+                Some(Some((x.hypot(y) * 100.0).round() / 100.0))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(painted, [Some(3.0), Some(2.0), Some(2.0), None, Some(3.0)]);
+}
+
+/// PDF output embeds a CIDFont once for every font made of it, and each
+/// keeps its own matrix, whichever came first.
+#[cfg(feature = "pdf-output")]
+#[test]
+fn pdf_output_follows_each_cidfonts_matrix() {
+    let drawn = same_in_pdf(
+        "/show1 { % cmapname x\n\
+           exch /F exch compose 20 scalefont setfont 100 moveto (ABAa) show } def\n\
+         /Turn { 0 beginusematrix [0 1 -1 0 0 0] endusematrix } cmap /Turn 50 show1\n\
+         /Slant { 0 beginusematrix [1 0 .3 1 0 .4] endusematrix } cmap /Slant 100 show1\n\
+         /Plain { } cmap /Plain 200 show1\n\
+         /Tall { 0 beginusematrix [.5 0 0 2 .2 0] endusematrix } cmap /Tall 300 show1",
+    );
+    assert_eq!(drawn[0], [30.0, 100.0, 50.0, 120.0]);
+    assert_eq!(drawn[4], [100.0, 108.0, 126.0, 128.0]);
+    assert_eq!(drawn[8], [200.0, 100.0, 220.0, 120.0]);
+    assert_eq!(drawn[12], [304.0, 100.0, 314.0, 140.0]);
 }

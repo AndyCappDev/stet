@@ -5549,7 +5549,8 @@ fn emit_text_element_with_fm(
     // Read FontMatrix (or use override)
     let fm = override_fm.unwrap_or_else(|| read_font_matrix(ctx, font_entity));
 
-    // Compute font_matrix scaled to point units.
+    // Compute font_matrix with its linear part scaled to point units; its
+    // translation is in user space as it is.
     // Type 1/2: FontMatrix is [0.001 ...] → multiply by 1000 to get point-scale
     // Type 42/0: FontMatrix is [1 ...] identity → multiply by 1 (already in points after scalefont)
     let fm_scale = if font_type == 0 || font_type == 42 {
@@ -5562,13 +5563,14 @@ fn emit_text_element_with_fm(
         fm.b * fm_scale,
         fm.c * fm_scale,
         fm.d * fm_scale,
-        fm.tx * fm_scale,
-        fm.ty * fm_scale,
+        fm.tx,
+        fm.ty,
     ];
 
     // Compute effective device-space font size:
-    // point_size × sqrt(scale_x × scale_y)
-    let point_size = fm.a * fm_scale;
+    // point_size × sqrt(scale_x × scale_y), the point size being the length
+    // the font matrix gives the em's width, whichever way it turns it.
+    let point_size = fm.a.hypot(fm.b) * fm_scale;
     let ctm = ctx.gstate.ctm;
     let scale_x = (ctm.a * ctm.a + ctm.b * ctm.b).sqrt();
     let scale_y = (ctm.c * ctm.c + ctm.d * ctm.d).sqrt();
@@ -5726,11 +5728,11 @@ fn get_paint_info(
         .get(font_dict, &DictKey::Name(ctx.name_cache.n_stroke_width))
         .and_then(|o| o.as_f64())
         .unwrap_or(0.0);
-    // Transform StrokeWidth from glyph space → user space → device space
-    let (sw_user, _) = font_matrix.transform_delta(stroke_width, 0.0);
-    let ctm_scale = (ctm.a * ctm.a + ctm.b * ctm.b).sqrt();
-    let sw_device = (sw_user * ctm_scale).abs();
-    (2, sw_device)
+    // Transform StrokeWidth from glyph space → user space → device space: its
+    // length there, whichever way the font matrix turns it.
+    let (x, y) = font_matrix.transform_delta(stroke_width, 0.0);
+    let (x, y) = ctm.transform_delta(x, y);
+    (2, x.hypot(y))
 }
 
 /// Transform all points in a path through a matrix (e.g., CTM for user→device conversion).

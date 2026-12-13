@@ -2091,7 +2091,7 @@ fn cid_map_gids(
 }
 
 /// Navigate from a Type 0 font dict to its CIDFont descendant (FDepVector[0]).
-fn get_cidfont_descendant<'d>(
+pub(crate) fn get_cidfont_descendant<'d>(
     fonts: &FontData,
     font: &'d FrozenDict,
 ) -> Option<&'d Arc<FrozenDict>> {
@@ -2100,6 +2100,17 @@ fn get_cidfont_descendant<'d>(
         .and_then(Frozen::as_array)?
         .first()
         .and_then(Frozen::as_dict)
+}
+
+/// A dict's `FontMatrix`.
+pub(crate) fn matrix(fonts: &FontData, dict: &FrozenDict) -> Option<Matrix> {
+    let (Frozen::Array(m) | Frozen::PackedArray(m)) = fonts.get(dict, b"FontMatrix")? else {
+        return None;
+    };
+    match m.iter().map(Frozen::as_f64).collect::<Option<Vec<_>>>()?[..] {
+        [a, b, c, d, tx, ty] => Some(Matrix::new(a, b, c, d, tx, ty)),
+        _ => None,
+    }
 }
 
 /// Concatenate sfnts array from a CIDFont/Type42 dict into raw TrueType data.
@@ -2318,8 +2329,9 @@ fn truetype_cid_widths(
         .collect()
 }
 
-/// A TrueType CIDFont's glyph space, the em, to text space: the widths
-/// above take the CIDFont's `FontMatrix` as the identity.
+/// A TrueType CIDFont's glyph space, the em, to text space: the font is
+/// embedded, and the widths above measured, with the identity for its
+/// `FontMatrix`.
 const TRUETYPE_GLYPH_TO_TEXT: Matrix = Matrix {
     a: 1.0,
     b: 0.0,
@@ -2636,12 +2648,15 @@ fn build_type42_font(writer: &mut PdfWriter, usage: &FontUsage, fonts: &FontData
 /// viewer advances by those widths, and a kern computed from any other
 /// would move the text after it. Call it once every page's text is
 /// tracked, so that the resource is the one that will be embedded.
-pub fn glyph_widths(usage: &FontUsage, fonts: &FontData) -> HashMap<u16, i32> {
+///
+/// For a CIDFont, also the `FontMatrix` it is embedded with, which is not
+/// always the one an instance of it has ([`FontUsage::placements`]).
+pub fn glyph_widths(usage: &FontUsage, fonts: &FontData) -> (HashMap<u16, i32>, Option<Matrix>) {
     let Some(font) = usage.root.as_ref() else {
-        return HashMap::new();
+        return (HashMap::new(), None);
     };
     let codes = usage.used_codes.iter().copied();
-    match usage.font_type {
+    let widths = match usage.font_type {
         1 => type1_widths(&Type1Glyphs::new(usage, fonts), usage, fonts, codes),
         2 => type2_widths(fonts, font, codes),
         0 | 42 => match get_cidfont_descendant(fonts, font) {
@@ -2649,26 +2664,30 @@ pub fn glyph_widths(usage: &FontUsage, fonts: &FontData) -> HashMap<u16, i32> {
                 if concatenate_sfnts(fonts, cidfont).is_none()
                     && crate::cid_type0::handles(fonts, cidfont)
                 {
-                    return crate::cid_type0::widths(usage, fonts, cidfont);
+                    return match crate::cid_type0::measure(usage, fonts, cidfont) {
+                        Some((widths, matrix)) => (widths, Some(matrix)),
+                        None => (HashMap::new(), None),
+                    };
                 }
-                CidTrueType::new(fonts, cidfont, &usage.used_codes)
-                    .map(|tt| {
-                        truetype_cid_widths(
-                            fonts,
-                            cidfont,
-                            &tt.font_data,
-                            &usage.used_codes,
-                            &tt.cid_to_gid,
-                        )
-                    })
-                    .unwrap_or_default()
+                let Some(tt) = CidTrueType::new(fonts, cidfont, &usage.used_codes) else {
+                    return (HashMap::new(), None);
+                };
+                let widths = truetype_cid_widths(
+                    fonts,
+                    cidfont,
+                    &tt.font_data,
+                    &usage.used_codes,
+                    &tt.cid_to_gid,
+                );
+                return (widths, Some(TRUETYPE_GLYPH_TO_TEXT));
             }
             None => concatenate_sfnts(fonts, font)
                 .map(|data| type42_widths(fonts, font, &data, codes))
                 .unwrap_or_default(),
         },
         _ => HashMap::new(),
-    }
+    };
+    (widths, None)
 }
 
 /// The widths of a Type 2 (CFF) font's `codes`, by its Type 2 charstrings.

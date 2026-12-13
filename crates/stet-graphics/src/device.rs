@@ -396,7 +396,10 @@ pub struct TextParams {
     pub color: DeviceColor,
     /// CTM at render time.
     pub ctm: [f64; 6],
-    /// User-space font matrix (scaled to point units).
+    /// The font's `FontMatrix`, glyph space to user space, its linear part
+    /// scaled to point units (a 1-unit em) and its translation in user space.
+    /// For a Type 0 font (`font_type` 0), the Type 0 font's own: the CIDFont
+    /// it draws with has another, applied before it.
     pub font_matrix: [f64; 6],
     /// PaintType: 0 = fill (default), 2 = stroke (outlined glyphs).
     pub paint_type: i32,

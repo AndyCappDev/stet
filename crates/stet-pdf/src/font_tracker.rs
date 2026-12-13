@@ -9,9 +9,11 @@ use std::sync::Arc;
 
 use stet_core::font_snapshot::{Frozen, FrozenDict, FrozenFont};
 use stet_core::object::NameId;
+use stet_fonts::geometry::Matrix;
 use stet_graphics::device::TextParams;
 
 use crate::font_data::FontData;
+use crate::font_embedder;
 
 /// Standard 14 PDF font names that don't require embedding.
 const STANDARD_14: &[&[u8]] = &[
@@ -77,6 +79,37 @@ pub struct FontUsage {
     /// used code: set by `font_embedder::glyph_widths` once every page's text
     /// is tracked, before any content stream is built.
     pub widths: HashMap<u16, i32>,
+    /// For each instance of a CIDFont that `makefont`, or a CMap's
+    /// `usematrix`, gave another matrix than the one the font is embedded
+    /// with: what its matrix does beyond that one, applied to the embedded
+    /// font's text space before the Type 0 font's own matrix. Set with
+    /// `widths`.
+    pub placements: HashMap<FontId, Matrix>,
+}
+
+impl FontUsage {
+    /// Set `widths` and `placements`, once every page's text is tracked.
+    pub fn measure(&mut self, fonts: &FontData) {
+        let (widths, embedded) = font_embedder::glyph_widths(self, fonts);
+        self.widths = widths;
+        let Some((embedded, to_glyphs)) = embedded.and_then(|m| Some((m, m.invert()?))) else {
+            return;
+        };
+        self.placements = self
+            .all_fonts
+            .iter()
+            .filter_map(|root| {
+                let cidfont = font_embedder::get_cidfont_descendant(fonts, root)?;
+                let own = font_embedder::matrix(fonts, cidfont)?;
+                (own.to_array() != embedded.to_array()).then(|| {
+                    (
+                        FontId::Copy(Arc::as_ptr(root) as usize),
+                        own.multiply(&to_glyphs),
+                    )
+                })
+            })
+            .collect();
+    }
 }
 
 /// Font deduplication key: (font_name, font_type).
@@ -238,6 +271,7 @@ impl FontTracker {
                     is_standard_14: STANDARD_14.contains(&params.font_name.as_slice()),
                     sample_params: params.clone(),
                     widths: HashMap::new(),
+                    placements: HashMap::new(),
                 });
                 group.push(idx);
                 idx
@@ -286,6 +320,13 @@ impl FontTracker {
         self.instance_to_font
             .get(&font)
             .is_some_and(|&i| !self.fonts[i].widths.is_empty())
+    }
+
+    /// What a font instance's matrix does beyond the one its CIDFont is
+    /// embedded with ([`FontUsage::placements`]), if anything.
+    pub fn placement(&self, font: FontId) -> Option<&Matrix> {
+        let &i = self.instance_to_font.get(&font)?;
+        self.fonts[i].placements.get(&font)
     }
 
     /// Look up a glyph width for a font instance and character code.

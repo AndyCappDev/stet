@@ -476,6 +476,41 @@ fn pdf_output_draws_a_cidfont_at_any_font_number() {
     assert_same_fills(&expected, &pdf_fills(&ps));
 }
 
+/// Fonts `makefont` made of one CIDFont share its embedded font, and each
+/// keeps its own matrix, whichever came first. They all drew with the
+/// first one's.
+#[cfg(feature = "pdf-output")]
+#[test]
+fn pdf_output_keeps_each_cidfonts_matrix() {
+    let mut type1 = b"%!PS\n<< /PageSize [600 400] >> setpagedevice\n".to_vec();
+    type1.extend(font(false));
+    let mut cff = subset_cff_font();
+    cff.truncate(cff.len() - "showpage\n".len());
+    for (mut ps, name, codes) in [
+        (type1, "T1CID", "<000100020001>"),
+        (cff, "SubCID", "<000300070003>"),
+    ] {
+        ps.extend(
+            format!(
+                "/showas {{ % matrix x y\n\
+                   moveto /{name} /CIDFont findresource exch makefont\n\
+                   /G /Identity-H 3 -1 roll 1 array astore composefont\n\
+                   100 scalefont setfont {codes} show {MARK} }} def\n\
+                 [0 1 -1 0 0 0] 100 20 showas\n\
+                 [1 0 0 1 0 0] 200 20 showas\n\
+                 [1 0 .5 1 .1 .2] 200 150 showas\n\
+                 [2 0 0 .5 0 0] 10 250 showas\nshowpage\n"
+            )
+            .bytes(),
+        );
+        let expected = ps_fills(&ps);
+        // Three glyphs and the marker, four times, after any the font's own
+        // job shows.
+        assert!(expected.len() >= 16, "{expected:?}");
+        assert_same_fills(&expected, &pdf_fills(&ps));
+    }
+}
+
 /// A subset CFF CIDFont, as a producer embeds one: its charset maps GIDs
 /// to scattered CIDs, and its FDSelect picks between two Font DICTs with
 /// different default widths. CID 3 is a 100-unit square at (100, 100),

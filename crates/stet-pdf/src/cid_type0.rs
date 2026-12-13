@@ -42,6 +42,7 @@ use stet_fonts::type1_to_type2::{self, Type2Glyph};
 use stet_fonts::type2_charstring;
 
 use crate::font_data::FontData;
+use crate::font_embedder;
 use crate::font_tracker::FontUsage;
 use crate::pdf_objects::PdfObj;
 use crate::pdf_writer::PdfWriter;
@@ -52,20 +53,20 @@ pub(crate) fn handles(fonts: &FontData, cidfont: &FrozenDict) -> bool {
 }
 
 /// Widths of the used CIDs, in thousandths of text space, for positioning
-/// text in the content stream.
-pub(crate) fn widths(
+/// text in the content stream, and the CIDFont matrix the font is embedded
+/// with ([`Prepared::cidfont_matrix`]).
+pub(crate) fn measure(
     usage: &FontUsage,
     fonts: &FontData,
     cidfont: &Arc<FrozenDict>,
-) -> HashMap<u16, i32> {
-    match prepare(fonts, cidfont, &usage.used_codes) {
-        Ok(font) => usage
-            .used_codes
-            .iter()
-            .map(|&cid| (cid, font.width_of(cid)))
-            .collect(),
-        Err(_) => HashMap::new(),
-    }
+) -> Option<(HashMap<u16, i32>, Matrix)> {
+    let font = prepare(fonts, cidfont, &usage.used_codes).ok()?;
+    let widths = usage
+        .used_codes
+        .iter()
+        .map(|&cid| (cid, font.width_of(cid)))
+        .collect();
+    Some((widths, font.cidfont_matrix))
 }
 
 /// Embed `cidfont` for `usage` as a Type 0 font over a `CIDFontType0`
@@ -148,12 +149,7 @@ pub(crate) fn build(
         cid_font.push((b"W".to_vec(), PdfObj::Array(w)));
     }
     if usage.wmode == 1 {
-        let w2 = crate::font_embedder::w2_array(
-            fonts,
-            cidfont,
-            &usage.used_codes,
-            &glyph_to_text(fonts, cidfont),
-        );
+        let w2 = font_embedder::w2_array(fonts, cidfont, &usage.used_codes, &font.cidfont_matrix);
         if !w2.is_empty() {
             cid_font.push((b"W2".to_vec(), PdfObj::Array(w2)));
         }
@@ -164,10 +160,7 @@ pub(crate) fn build(
         (b"Type".to_vec(), PdfObj::name("Font")),
         (b"Subtype".to_vec(), PdfObj::name("Type0")),
         (b"BaseFont".to_vec(), PdfObj::Name(usage.font_name.clone())),
-        (
-            b"Encoding".to_vec(),
-            crate::font_embedder::identity_cmap(usage),
-        ),
+        (b"Encoding".to_vec(), font_embedder::identity_cmap(usage)),
         (
             b"DescendantFonts".to_vec(),
             PdfObj::Array(vec![PdfObj::Ref(cid_font)]),
@@ -195,6 +188,12 @@ struct Prepared {
     widths: BTreeMap<u16, i32>,
     /// Width of a CID the font has no glyph for: CID 0's.
     default_width: i32,
+    /// The CIDFont `FontMatrix` the font is embedded with: the scale of the
+    /// one it is shown with, or for a CFF font its own. Fonts `makefont` or a
+    /// CMap's `usematrix` made of one CIDFont share one PDF font, and what
+    /// each one's matrix does beyond this one goes to its text matrices
+    /// ([`FontUsage::placements`]).
+    cidfont_matrix: Matrix,
 }
 
 impl Prepared {
@@ -277,19 +276,21 @@ fn prepare(
         Err("neither GlyphData nor CFF data".into())
     }?;
     // A `CDevProc` may have shown a glyph with another width.
-    let fm = glyph_to_text(fonts, cidfont);
+    let fm = font.cidfont_matrix;
     for &cid in used {
-        if let Some(w) = crate::font_embedder::shown_width(fonts, cidfont, cid, &fm) {
+        if let Some(w) = font_embedder::shown_width(fonts, cidfont, cid, &fm) {
             font.widths.insert(cid, w);
         }
     }
     Ok(font)
 }
 
-/// The CIDFont's glyph space to text space, its `FontMatrix`: the space
-/// the interpreter's glyph metrics are in.
-fn glyph_to_text(fonts: &FontData, cidfont: &FrozenDict) -> Matrix {
-    matrix(fonts, cidfont).unwrap_or(Matrix::scale(0.001, 0.001))
+/// The scale of `cidfont`'s `FontMatrix`, the length it gives a glyph
+/// space unit along x, as a matrix: the `FontMatrix` itself, unless that
+/// also turns, slants, stretches or moves the glyphs.
+fn matrix_scale(fonts: &FontData, cidfont: &FrozenDict) -> Matrix {
+    let scale = font_embedder::matrix(fonts, cidfont).map_or(0.001, |m| m.a.hypot(m.b));
+    Matrix::scale(scale, scale)
 }
 
 /// One `FDArray` font of a GlyphData CIDFont.
@@ -409,8 +410,7 @@ fn prepare_glyph_data(
             .collect::<Result<Vec<_>, _>>()?,
         _ => return Err("no FDArray".into()),
     };
-    let font_matrix =
-        matrix(fonts, cidfont).unwrap_or(Matrix::new(0.001, 0.0, 0.0, 0.001, 0.0, 0.0));
+    let font_matrix = matrix_scale(fonts, cidfont);
     let combined: Vec<Matrix> = fds
         .iter()
         .map(|fd| font_matrix.multiply(&fd.matrix))
@@ -512,6 +512,7 @@ fn prepare_glyph_data(
         fd_matrices,
         widths,
         default_width,
+        cidfont_matrix: font_matrix,
     })
 }
 
@@ -555,6 +556,7 @@ fn prepare_cff(data: &[u8], name: &str, used: &HashSet<u16>) -> Result<Prepared,
         fd_matrices,
         widths,
         default_width,
+        cidfont_matrix: top,
     })
 }
 
@@ -601,14 +603,6 @@ fn bytes(fonts: &FontData, obj: &Frozen) -> Option<Vec<u8>> {
 fn numbers(obj: &Frozen) -> Option<Vec<f64>> {
     match obj {
         Frozen::Array(a) | Frozen::PackedArray(a) => a.iter().map(Frozen::as_f64).collect(),
-        _ => None,
-    }
-}
-
-/// A dict's `FontMatrix`.
-fn matrix(fonts: &FontData, dict: &FrozenDict) -> Option<Matrix> {
-    match numbers(fonts.get(dict, b"FontMatrix")?)?[..] {
-        [a, b, c, d, tx, ty] => Some(Matrix::new(a, b, c, d, tx, ty)),
         _ => None,
     }
 }
@@ -666,7 +660,7 @@ fn cff_name(name: &[u8]) -> String {
 /// Resolve one `FDArray` font against the glyph data its subroutines live
 /// in.
 fn source_fd(fonts: &FontData, fd: &FrozenDict, data: &[u8]) -> Result<SourceFd, String> {
-    let matrix = matrix(fonts, fd).unwrap_or(Matrix::identity());
+    let matrix = font_embedder::matrix(fonts, fd).unwrap_or(Matrix::identity());
     let Some(Frozen::Dict(private)) = fonts.get(fd, b"Private") else {
         return Ok(SourceFd {
             matrix,

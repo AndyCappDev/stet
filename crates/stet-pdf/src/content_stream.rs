@@ -8,7 +8,6 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write as IoWrite;
 
 use crate::font_data::FontData;
-use crate::font_embedder;
 use crate::font_tracker::FontId;
 use crate::font_tracker::FontTracker;
 use crate::image_ops::{self, ImageXObject};
@@ -1398,7 +1397,7 @@ pub fn track_fonts(list: &DisplayList, font_tracker: &mut FontTracker, fonts: Op
 /// the embedded font's.
 pub fn measure_widths(font_tracker: &mut FontTracker, fonts: &FontData) {
     for usage in font_tracker.fonts_mut() {
-        usage.widths = font_embedder::glyph_widths(usage, fonts);
+        usage.measure(fonts);
     }
 }
 
@@ -1515,6 +1514,10 @@ fn flush_text_batch(
     gs.fill_cs_name = None;
     gs.stroke_color = None;
     gs.stroke_cs_name = None;
+    // Outlined text sets its own line width.
+    if batch.iter().any(|params| params.paint_type == 2) {
+        gs.line_width = -1.0;
+    }
 }
 
 /// Emit a non-stroking (fill) color command.
