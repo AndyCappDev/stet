@@ -228,12 +228,30 @@
 
     /endusematrix {
         % matrix endusematrix -
-        currentdict exch .usematrixfontnum exch put
+        % composefont makes the font from its matrix in .FontMatrices.
+        .fontmatrices .usematrixfontnum 3 -1 roll put
+    } bind
+
+    % - .fontmatrices dict
+    % The CMap's .FontMatrices: the usematrix matrix of each font number that
+    % has one.
+    /.fontmatrices {
+        currentdict /.FontMatrices known not {
+            currentdict /.FontMatrices 4 dict put
+        } if
+        currentdict /.FontMatrices get
     } bind
 
     /usecmap {
         % name usecmap -
+        % The parent's mappings are read through UseCMap. Its matrices are
+        % copied, so that a later usematrix here changes this CMap's only.
         /CMap findresource
+        dup /.FontMatrices known {
+            dup /.FontMatrices get {
+                .fontmatrices 3 1 roll put
+            } forall
+        } if
         currentdict exch /UseCMap exch put
     } bind
 

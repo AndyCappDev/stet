@@ -34,6 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose matrix slants, turns or stretches its glyphs came out the wrong
   shape under a second matrix that does. `selectfont` with a matrix did
   the same, and `scalefont` did not scale an earlier translation.
+- **A CMap's `usematrix` transforms its font.** `beginusematrix` and
+  `endusematrix` give a matrix for one of the fonts a CMap selects (PLRM
+  5.11.4), which `composefont` now applies to that font as `makefont`
+  would, its advance widths with it; stet kept the matrix and did nothing
+  with it. `usecmap` carries a CMap's matrices to the one built on it.
 - **A Type 0 CIDFont without subroutines draws when it says so with
   zeros.** `/SubrCount 0` with `/SDBytes 0` raised `invalidfont`.
 - **`glyphshow` by name on TrueType fonts, and `.notdef` for a missing

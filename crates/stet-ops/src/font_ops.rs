@@ -144,27 +144,13 @@ pub fn op_makefont(ctx: &mut Context) -> Result<(), PsError> {
     let matrix_obj = ctx.o_stack.peek(0)?;
     let font_obj = ctx.o_stack.peek(1)?;
 
-    // Extract the 6-element matrix from the array
-    let (mat_entity, mat_start, mat_len) = match matrix_obj.value {
-        PsValue::Array { entity, start, len } => {
-            if len != 6 {
-                return Err(PsError::RangeCheck);
-            }
-            (entity, start, len)
-        }
-        _ => return Err(PsError::TypeCheck),
-    };
-    matrix_obj.flags.require_read()?;
+    let m = read_matrix_operand(ctx, &matrix_obj)?;
 
     let font_entity = match font_obj.value {
         PsValue::Dict(e) => e,
         _ => return Err(PsError::TypeCheck),
     };
     ctx.dicts.require_read(font_entity)?;
-
-    // Read matrix values
-    let elems = ctx.arrays.get(mat_entity, mat_start, mat_len);
-    let m = read_matrix_from_array(elems)?;
 
     ctx.o_stack.pop()?;
     ctx.o_stack.pop()?;
@@ -314,7 +300,9 @@ pub fn op_dot_loadfont(ctx: &mut Context) -> Result<(), PsError> {
 /// Constructs a Type 0 composite font from a CMap and an array of
 /// descendant CIDFonts. The CMap is resolved from the CMap resource
 /// category, and each element of the array is resolved from CIDFont
-/// (then Font) resource categories if not already a dict.
+/// (then Font) resource categories if not already a dict. A descendant the
+/// CMap gives a matrix with `usematrix` is made from that font as `makefont`
+/// makes it.
 pub fn op_composefont(ctx: &mut Context) -> Result<(), PsError> {
     if ctx.o_stack.len() < 3 {
         return Err(PsError::StackUnderflow);
@@ -376,6 +364,7 @@ pub fn op_composefont(ctx: &mut Context) -> Result<(), PsError> {
             _ => return Err(PsError::TypeCheck),
         }
     }
+    apply_usematrix(ctx, &cmap_dict, &mut resolved_fonts)?;
 
     ctx.o_stack.pop()?; // array
     ctx.o_stack.pop()?; // cmapname
@@ -576,6 +565,56 @@ fn find_resource_or_load(ctx: &mut Context, name: &[u8], category: &[u8]) -> Opt
 }
 
 // --- Helpers ---
+
+/// Replace each of `fonts`, the descendants of a composite font by font
+/// number, with the font `makefont` makes of it and the matrix `cmap` gives
+/// that number (`beginusematrix` … `endusematrix`, which CIDInit keeps in
+/// the CMap's `.FontMatrices`). A matrix for a number past the last font is
+/// unused, as in Ghostscript.
+fn apply_usematrix(
+    ctx: &mut Context,
+    cmap: &PsObject,
+    fonts: &mut [PsObject],
+) -> Result<(), PsError> {
+    let dict_entry = |ctx: &Context, dict: &PsObject, key: &[u8]| {
+        let PsValue::Dict(dict) = dict.value else {
+            return None;
+        };
+        ctx.dicts.get(dict, &DictKey::Name(ctx.names.find(key)?))
+    };
+    let Some(PsValue::Dict(matrices)) =
+        dict_entry(ctx, cmap, b".FontMatrices").map(|obj| obj.value)
+    else {
+        return Ok(());
+    };
+    for (number, font) in fonts.iter_mut().enumerate() {
+        let key = DictKey::Int(number as i64);
+        let Some(matrix) = ctx.dicts.get(matrices, &key) else {
+            continue;
+        };
+        let matrix = read_matrix_operand(ctx, &matrix)?;
+        let PsValue::Dict(dict) = font.value else {
+            return Err(PsError::TypeCheck);
+        };
+        ctx.dicts.require_read(dict)?;
+        *font = copy_font_with_matrix(ctx, dict, &matrix)?;
+    }
+    Ok(())
+}
+
+/// Read a matrix operand: a readable array or packed array of six numbers.
+fn read_matrix_operand(ctx: &Context, obj: &PsObject) -> Result<Matrix, PsError> {
+    let (PsValue::Array { entity, start, len } | PsValue::PackedArray { entity, start, len }) =
+        obj.value
+    else {
+        return Err(PsError::TypeCheck);
+    };
+    if len != 6 {
+        return Err(PsError::RangeCheck);
+    }
+    obj.flags.require_read()?;
+    read_matrix_from_array(ctx.arrays.get(entity, start, len))
+}
 
 /// Read a 6-element Matrix from an array of PsObjects.
 fn read_matrix_from_array(elems: &[PsObject]) -> Result<Matrix, PsError> {
