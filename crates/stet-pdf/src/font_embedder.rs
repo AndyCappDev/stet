@@ -1006,35 +1006,55 @@ fn type1_widths(
     widths
 }
 
-/// The widths of a Type 42 font's `codes`: Encoding to glyph name,
-/// CharStrings to glyph index, `hmtx` to advance. A code with no glyph has
-/// no width.
-fn type42_widths(
+/// The glyph index a Type 42 resource draws each of `codes` with, found as
+/// `show` finds it: the glyph name an instance's Encoding gives the code, and
+/// the index its CharStrings gives that name. A code with no name, or a name
+/// with no entry, has `.notdef`'s, which is glyph 0 unless CharStrings says
+/// otherwise.
+fn type42_gids(
     fonts: &FontData,
-    font: &FrozenDict,
-    font_data: &[u8],
+    usage: &FontUsage,
     codes: impl IntoIterator<Item = u16>,
-) -> HashMap<u16, i32> {
-    let scale = 1000.0 / truetype::get_units_per_em(font_data) as f64;
-    let mut widths: HashMap<u16, i32> = HashMap::new();
-    let (Some(enc), Some(cs)) = (
-        encoding_of(fonts, font),
-        dict_of(fonts, font, b"CharStrings"),
-    ) else {
-        return widths;
+) -> HashMap<u16, u16> {
+    let instances: Vec<(&[Frozen], &FrozenDict)> = usage
+        .all_fonts
+        .iter()
+        .filter_map(|font| {
+            let encoding = encoding_of(fonts, font)?;
+            Some((encoding, &**dict_of(fonts, font, b"CharStrings")?))
+        })
+        .collect();
+    let gid_of = |char_strings: &FrozenDict, name| {
+        let gid = char_strings.get_name(name).and_then(Frozen::as_i32)?;
+        u16::try_from(gid).ok()
     };
-    for code in codes {
-        let Some(glyph_name_id) = glyph_at(enc, code) else {
-            continue;
-        };
-        let Some(gid) = cs.get_name(glyph_name_id).and_then(Frozen::as_i32) else {
-            continue;
-        };
-        if let Some(aw) = truetype::get_advance_width(font_data, gid as u16) {
-            widths.insert(code, (aw as f64 * scale).round() as i32);
-        }
-    }
-    widths
+    let notdef_name = fonts.find(b".notdef");
+    let notdef = instances
+        .iter()
+        .find_map(|(_, char_strings)| gid_of(char_strings, notdef_name?))
+        .unwrap_or(0);
+    codes
+        .into_iter()
+        .map(|code| {
+            let gid = instances.iter().find_map(|(encoding, char_strings)| {
+                let name = glyph_at(encoding, code).filter(|&name| Some(name) != notdef_name)?;
+                gid_of(char_strings, name)
+            });
+            (code, gid.unwrap_or(notdef))
+        })
+        .collect()
+}
+
+/// The widths of a Type 42 font's codes, given the glyph index of each: the
+/// glyph's `hmtx` advance.
+fn type42_widths(font_data: &[u8], gids: &HashMap<u16, u16>) -> HashMap<u16, i32> {
+    let scale = 1000.0 / truetype::get_units_per_em(font_data) as f64;
+    gids.iter()
+        .filter_map(|(&code, &gid)| {
+            let advance = truetype::get_advance_width(font_data, gid)?;
+            Some((code, (advance as f64 * scale).round() as i32))
+        })
+        .collect()
 }
 
 /// Build a Type 1 font resource.
@@ -1561,77 +1581,81 @@ fn compute_used_gids(font_data: &[u8], seed_gids: &HashSet<u16>) -> HashSet<u16>
 /// Subset a TrueType font by zeroing out unused glyf entries.
 ///
 /// Preserves GID numbering — unused glyphs become zero-length entries in loca.
-/// All other tables (cmap, hmtx, head, hhea, maxp, etc.) are kept unchanged
-/// except head.indexToLocFormat which is set to 1 (long format).
+/// `None` for a font with no glyf or loca table, which has nothing to subset.
 fn subset_truetype(font_data: &[u8], used_gids: &HashSet<u16>) -> Option<Vec<u8>> {
-    // Get numGlyphs from maxp
-    let (maxp_off, _) = truetype::find_table(font_data, b"maxp")?;
-    if maxp_off + 6 > font_data.len() {
-        return None;
-    }
-    let num_glyphs = truetype::read_u16(font_data, maxp_off + 4) as usize;
-    let has_glyf = truetype::find_table(font_data, b"glyf").is_some();
-    let has_loca = truetype::find_table(font_data, b"loca").is_some();
-    if !has_glyf || !has_loca {
-        return None; // no glyf/loca tables — can't subset
-    }
+    truetype::find_table(font_data, b"glyf")?;
+    truetype::find_table(font_data, b"loca")?;
+    with_glyphs(font_data, |gid| {
+        used_gids
+            .contains(&gid)
+            .then(|| truetype::get_glyf_data(font_data, gid))
+            .flatten()
+    })
+}
 
-    // Build new glyf and loca tables
-    let mut new_glyf: Vec<u8> = Vec::new();
-    let mut loca_offsets: Vec<u32> = Vec::with_capacity(num_glyphs + 1);
+/// `font_data` with the glyph descriptions `glyph` gives each glyph index,
+/// in new glyf and loca tables. Every other table is kept, except that
+/// head.indexToLocFormat is set to 1, for the long offsets loca has.
+fn with_glyphs(font_data: &[u8], glyph: impl Fn(u16) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let num_glyphs = truetype::table_data(font_data, b"maxp")
+        .filter(|maxp| maxp.len() >= 6)
+        .map(|maxp| truetype::read_u16(maxp, 4))
+        .filter(|&n| n > 0)?;
+
+    let mut glyf: Vec<u8> = Vec::new();
+    let mut loca: Vec<u8> = Vec::with_capacity((usize::from(num_glyphs) + 1) * 4);
     for gid in 0..num_glyphs {
-        loca_offsets.push(new_glyf.len() as u32);
-        if used_gids.contains(&(gid as u16))
-            && let Some(glyf_bytes) = truetype::get_glyf_data(font_data, gid as u16)
-        {
-            new_glyf.extend_from_slice(&glyf_bytes);
+        // A glyph without a description starts where the next one does.
+        loca.extend_from_slice(&(glyf.len() as u32).to_be_bytes());
+        if let Some(bytes) = glyph(gid) {
+            glyf.extend_from_slice(&bytes);
             // Pad to 2-byte alignment
-            if !new_glyf.len().is_multiple_of(2) {
-                new_glyf.push(0);
+            if !glyf.len().is_multiple_of(2) {
+                glyf.push(0);
             }
         }
-        // Unused glyphs: no data written, loca[gid] == loca[gid+1] → zero-length
     }
-    loca_offsets.push(new_glyf.len() as u32);
+    loca.extend_from_slice(&(glyf.len() as u32).to_be_bytes());
 
-    // Build loca table (long format)
-    let mut loca_data = Vec::with_capacity(loca_offsets.len() * 4);
-    for &off in &loca_offsets {
-        loca_data.extend_from_slice(&off.to_be_bytes());
+    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"glyf", glyf), (b"loca", loca)];
+    if let Some(head) = truetype::table_data(font_data, b"head").filter(|head| head.len() >= 52) {
+        let mut head = head.to_vec();
+        head[50..52].copy_from_slice(&1u16.to_be_bytes());
+        tables.push((b"head", head));
     }
+    Some(with_tables(font_data, tables))
+}
 
-    // Reassemble font: copy all tables except glyf/loca, replace those
-    let num_tables = truetype::read_u16(font_data, 4) as usize;
-    let mut keep_tables: Vec<(&[u8], Vec<u8>)> = Vec::new();
-
-    for i in 0..num_tables {
-        let entry_off = 12 + i * 16;
-        if entry_off + 16 > font_data.len() {
-            break;
+/// `font_data` with `tables` in place of its own of the same tags, or added
+/// to them, less the `gdir` table that marks a PostScript font as keeping
+/// its glyphs in `GlyphDirectory`.
+fn with_tables(font_data: &[u8], tables: Vec<(&[u8; 4], Vec<u8>)>) -> Vec<u8> {
+    let num_tables = match font_data.len() {
+        0..6 => 0,
+        _ => truetype::read_u16(font_data, 4) as usize,
+    };
+    let mut all: Vec<(&[u8], Vec<u8>)> = Vec::new();
+    for entry in font_data
+        .get(12..)
+        .unwrap_or_default()
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .take(num_tables)
+    {
+        let tag = &entry[..4];
+        if tag == b"gdir" || tables.iter().any(|(new, _)| tag == *new) {
+            continue;
         }
-        let tag = &font_data[entry_off..entry_off + 4];
-        let tbl_offset = truetype::read_u32(font_data, entry_off + 8) as usize;
-        let tbl_length = truetype::read_u32(font_data, entry_off + 12) as usize;
-
-        if tag == b"glyf" || tag == b"loca" {
-            continue; // replaced below
-        }
-        if tbl_offset + tbl_length <= font_data.len() {
-            let mut data = font_data[tbl_offset..tbl_offset + tbl_length].to_vec();
-            // Update head.indexToLocFormat to long (1)
-            if tag == b"head" && data.len() >= 52 {
-                data[50] = 0;
-                data[51] = 1;
-            }
-            keep_tables.push((tag, data));
+        let offset = truetype::read_u32(entry, 8) as usize;
+        let length = truetype::read_u32(entry, 12) as usize;
+        if let Some(data) = font_data.get(offset..offset.saturating_add(length)) {
+            all.push((tag, data.to_vec()));
         }
     }
-
-    keep_tables.push((b"glyf", new_glyf));
-    keep_tables.push((b"loca", loca_data));
-    keep_tables.sort_by_key(|(tag, _)| *tag);
-
-    Some(assemble_truetype(&keep_tables))
+    all.extend(tables.into_iter().map(|(tag, data)| (&tag[..], data)));
+    all.sort_by_key(|(tag, _)| *tag);
+    assemble_truetype(&all)
 }
 
 // ============================================================
@@ -1641,94 +1665,24 @@ fn subset_truetype(font_data: &[u8], used_gids: &HashSet<u16>) -> Option<Vec<u8>
 /// Reconstruct a valid TrueType font by adding glyf/loca tables
 /// built from the PostScript GlyphDirectory.
 ///
-/// CUPS-style CIDFont Type 2 fonts store glyph outlines in PostScript
-/// GlyphDirectory dict (keyed by CID=GID via identity CIDMap). The sfnts
-/// only contains header/metric tables but no glyf/loca.
-fn reconstruct_truetype(
-    raw_sfnts: &[u8],
-    fonts: &FontData,
-    cidfont: &FrozenDict,
-) -> Option<Vec<u8>> {
-    // Get GlyphDirectory dict from the CIDFont
-    let glyph_directory = dict_of(fonts, cidfont, b"GlyphDirectory")?;
-
-    // Get numGlyphs from maxp table
-    let (maxp_off, _) = truetype::find_table(raw_sfnts, b"maxp")?;
-    if maxp_off + 6 > raw_sfnts.len() {
+/// A font downloaded glyph by glyph, as CUPS and PScript5 write them, keeps
+/// its glyph descriptions in GlyphDirectory, a dict keyed by glyph index.
+/// Its sfnts hold only header and metric tables, or have no glyf/loca for
+/// the glyphs added since. `directories` are those of every instance of the
+/// font, since each may hold only the glyphs shown until then.
+fn reconstruct_truetype(raw_sfnts: &[u8], directories: &[&FrozenDict]) -> Option<Vec<u8>> {
+    if directories.is_empty() {
         return None;
     }
-    let num_glyphs = truetype::read_u16(raw_sfnts, maxp_off + 4) as usize;
-    if num_glyphs == 0 {
-        return None;
-    }
-
-    // Build glyf table from GlyphDirectory entries
-    let mut glyf_data: Vec<u8> = Vec::new();
-    let mut loca_offsets: Vec<u32> = Vec::with_capacity(num_glyphs + 1);
-
-    for gid in 0..num_glyphs {
-        loca_offsets.push(glyf_data.len() as u32);
-        if let Some(Frozen::String(glyph_bytes)) = glyph_directory.get(&DictKey::Int(gid as i64))
-            && !glyph_bytes.is_empty()
-        {
-            glyf_data.extend_from_slice(glyph_bytes);
-            // Pad to 2-byte alignment
-            if !glyf_data.len().is_multiple_of(2) {
-                glyf_data.push(0);
-            }
-        }
-        // Empty glyphs get same offset as next → zero-length
-    }
-    // Final loca entry = total glyf size
-    loca_offsets.push(glyf_data.len() as u32);
-
-    // Build loca table (long format, uint32 entries)
-    let mut loca_data = Vec::with_capacity(loca_offsets.len() * 4);
-    for &offset in &loca_offsets {
-        loca_data.extend_from_slice(&offset.to_be_bytes());
-    }
-
-    // Parse existing table directory to collect table data
-    let num_tables_raw = if raw_sfnts.len() >= 6 {
-        truetype::read_u16(raw_sfnts, 4) as usize
-    } else {
-        return None;
-    };
-
-    let mut keep_tables: Vec<(&[u8], Vec<u8>)> = Vec::new();
-    for i in 0..num_tables_raw {
-        let entry_off = 12 + i * 16;
-        if entry_off + 16 > raw_sfnts.len() {
-            break;
-        }
-        let tag = &raw_sfnts[entry_off..entry_off + 4];
-        let tbl_offset = truetype::read_u32(raw_sfnts, entry_off + 8) as usize;
-        let tbl_length = truetype::read_u32(raw_sfnts, entry_off + 12) as usize;
-
-        // Skip gdir (non-standard) and any existing glyf/loca
-        if tag == b"gdir" || tag == b"glyf" || tag == b"loca" {
-            continue;
-        }
-
-        if tbl_offset + tbl_length <= raw_sfnts.len() {
-            let mut data = raw_sfnts[tbl_offset..tbl_offset + tbl_length].to_vec();
-            // Update head table: set indexToLocFormat = 1 (long format)
-            if tag == b"head" && data.len() >= 52 {
-                data[50] = 0;
-                data[51] = 1; // indexToLocFormat = 1 (long)
-            }
-            keep_tables.push((tag, data));
-        }
-    }
-
-    // Add new glyf and loca tables
-    keep_tables.push((b"glyf", glyf_data));
-    keep_tables.push((b"loca", loca_data));
-
-    // Sort by tag
-    keep_tables.sort_by_key(|(tag, _)| *tag);
-
-    Some(assemble_truetype(&keep_tables))
+    with_glyphs(raw_sfnts, |gid| {
+        directories
+            .iter()
+            .find_map(|directory| match directory.get(&DictKey::Int(gid.into())) {
+                Some(Frozen::String(bytes)) if !bytes.is_empty() => Some(bytes.to_vec()),
+                _ => None,
+            })
+            .or_else(|| truetype::get_glyf_data(raw_sfnts, gid))
+    })
 }
 
 /// Assemble a TrueType font binary from a list of (tag, data) pairs.
@@ -2282,7 +2236,8 @@ impl CidTrueType {
         let rebuilt = truetype::find_table(&raw_font_data, b"glyf").is_none()
             || truetype::find_table(&raw_font_data, b"loca").is_none();
         let font_data = if rebuilt {
-            reconstruct_truetype(&raw_font_data, fonts, cidfont).unwrap_or(raw_font_data)
+            let directory = dict_of(fonts, cidfont, b"GlyphDirectory").map(|d| &**d);
+            reconstruct_truetype(&raw_font_data, directory.as_slice()).unwrap_or(raw_font_data)
         } else {
             raw_font_data
         };
@@ -2514,50 +2469,79 @@ fn get_truetype_ascent_descent(font_data: &[u8], scale: f64) -> (f64, f64) {
     (800.0, -200.0)
 }
 
-/// Build a standalone Type 42 (TrueType) font resource for PDF.
+/// The `cmap` of a symbolic TrueType font that draws each code with the
+/// glyph index `gids` gives it.
 ///
-/// Type 42 fonts have sfnts directly on the font dict (not wrapped in Type 0).
-/// They use single-byte encoding with CharStrings mapping glyph names to GIDs.
-/// In PDF, these become `/Subtype /TrueType` with `/FontFile2`.
+/// Two subtables say the same, as Ghostscript writes them, for readers that
+/// look for either (ISO 32000-1 9.6.6.4): Macintosh Roman (1, 0), keyed by the
+/// code, and Microsoft Symbol (3, 0), keyed by 0xF000 plus the code.
+fn symbolic_cmap(gids: &HashMap<u16, u16>) -> Vec<u8> {
+    let first = gids.keys().copied().min().unwrap_or(0);
+    let last = gids.keys().copied().max().unwrap_or(0);
+    let glyphs = (first..=last).map(|code| gids.get(&code).copied().unwrap_or(0));
+    let count = last - first + 1;
+
+    // Format 6: a trimmed table, from `first`.
+    let roman_length = 10 + 2 * count;
+    let mut words: Vec<u16> = vec![0, 2]; // version, subtables
+    words.extend([1, 0, 0, 20]); // (1, 0), and the 32-bit offset of its subtable
+    words.extend([3, 0, 0, 20 + roman_length]); // (3, 0)
+    words.extend([6, roman_length, 0, first, count]);
+    words.extend(glyphs.clone());
+
+    // Format 4: one segment of codes, and the one that ends the table.
+    words.extend([4, 32 + 2 * count, 0]);
+    words.extend([4, 4, 1, 0]); // 2 × segments, and what a binary search needs
+    words.extend([0xF000 + last, 0xFFFF, 0]); // end codes, padding
+    words.extend([0xF000 + first, 0xFFFF]); // start codes
+    words.extend([0, 1]); // deltas
+    words.extend([4, 0]); // bytes from each of these to the segment's glyphs
+    words.extend(glyphs);
+    words.into_iter().flat_map(u16::to_be_bytes).collect()
+}
+
+/// Build a simple TrueType font resource for a Type 42 font.
+///
+/// A Type 42 font picks its glyphs by name through CharStrings, whose names
+/// need not mean anything to a PDF reader. PostScript never reads a `cmap`
+/// table, so its sfnts often have none, or one that says something else. So
+/// the font is written as a symbolic one, without an `Encoding`, whose codes
+/// lead straight to their glyphs through a `cmap` of our own.
 fn build_type42_font(writer: &mut PdfWriter, usage: &FontUsage, fonts: &FontData) -> Option<u32> {
     let font = usage.root.as_deref()?;
     let font_name_str = String::from_utf8_lossy(&usage.font_name);
 
-    // Extract TrueType binary from sfnts array on the font dict itself
+    // The glyphs are in GlyphDirectory if the font has one, else in sfnts.
     let font_data = concatenate_sfnts(fonts, font)?;
-    let units_per_em = truetype::get_units_per_em(&font_data);
-    let scale = 1000.0 / units_per_em as f64;
+    let directories: Vec<&FrozenDict> = usage
+        .program_fonts
+        .iter()
+        .filter_map(|instance| dict_of(fonts, instance, b"GlyphDirectory"))
+        .map(|directory| &**directory)
+        .collect();
+    let font_data = reconstruct_truetype(&font_data, &directories).unwrap_or(font_data);
+    let scale = 1000.0 / truetype::get_units_per_em(&font_data) as f64;
 
-    // Get encoding array
-    let encoding = encoding_of(fonts, font);
-
-    // Get CharStrings dict (maps glyph names → GID integers for Type 42)
-    let charstrings = dict_of(fonts, font, b"CharStrings");
-
-    // Determine FirstChar/LastChar
-    let mut first_char: u16 = 255;
-    let mut last_char: u16 = 0;
-    for &code in &usage.used_codes {
-        if code <= 255 {
-            first_char = first_char.min(code);
-            last_char = last_char.max(code);
-        }
-    }
-    if first_char > last_char {
-        first_char = 0;
-        last_char = 0;
-    }
+    let codes = || usage.used_codes.iter().copied().filter(|&code| code <= 255);
+    let first_char = codes().min().unwrap_or(0);
+    let last_char = codes().max().unwrap_or(0);
 
     // Widths for every code in FirstChar..LastChar, not just the used ones.
-    let widths = type42_widths(fonts, font, &font_data, first_char..=last_char);
-
-    // Build Widths array
+    let widths = type42_widths(
+        &font_data,
+        &type42_gids(fonts, usage, first_char..=last_char),
+    );
     let widths_array: Vec<PdfObj> = (first_char..=last_char)
         .map(|code| PdfObj::Int(*widths.get(&code).unwrap_or(&0) as i64))
         .collect();
 
     // Build ToUnicode CMap
-    let tounicode_map = build_tounicode_map(fonts, encoding, &usage.used_codes);
+    let encodings: Vec<Option<&[Frozen]>> = usage
+        .all_fonts
+        .iter()
+        .map(|instance| encoding_of(fonts, instance))
+        .collect();
+    let tounicode_map = build_tounicode_map_multi(fonts, &encodings, &usage.used_codes);
     let tounicode_ref = if !tounicode_map.is_empty() {
         let cmap_data = generate_tounicode_cmap(&tounicode_map, &font_name_str);
         Some(writer.add_stream(Vec::new(), &cmap_data, true))
@@ -2565,28 +2549,11 @@ fn build_type42_font(writer: &mut PdfWriter, usage: &FontUsage, fonts: &FontData
         None
     };
 
-    // Subset TrueType font: collect used GIDs via Encoding → CharStrings mapping
-    let font_data = if let (Some(enc), Some(cs)) = (encoding, charstrings) {
-        let mut seed_gids: HashSet<u16> = HashSet::new();
-        for &code in &usage.used_codes {
-            if code > 255 {
-                continue;
-            }
-            if let Some(name_id) = glyph_at(enc, code)
-                && let Some(gid) = cs.get_name(name_id).and_then(Frozen::as_i32)
-            {
-                seed_gids.insert(gid as u16);
-            }
-        }
-        if seed_gids.is_empty() {
-            font_data // can't determine used GIDs, embed whole
-        } else {
-            let used_gids = compute_used_gids(&font_data, &seed_gids);
-            subset_truetype(&font_data, &used_gids).unwrap_or(font_data)
-        }
-    } else {
-        font_data // no Encoding/CharStrings, embed whole
-    };
+    // Keep the glyphs the text uses, and lead its codes to them.
+    let gids = type42_gids(fonts, usage, codes());
+    let used_gids = compute_used_gids(&font_data, &gids.values().copied().collect());
+    let font_data = subset_truetype(&font_data, &used_gids).unwrap_or(font_data);
+    let font_data = with_tables(&font_data, vec![(b"cmap", symbolic_cmap(&gids))]);
 
     // Embed TrueType binary as FontFile2
     let font_file_entries = vec![(b"Length1".to_vec(), PdfObj::Int(font_data.len() as i64))];
@@ -2601,7 +2568,7 @@ fn build_type42_font(writer: &mut PdfWriter, usage: &FontUsage, fonts: &FontData
         let entries = vec![
             (b"Type".to_vec(), PdfObj::name("FontDescriptor")),
             (b"FontName".to_vec(), PdfObj::Name(usage.font_name.clone())),
-            (b"Flags".to_vec(), PdfObj::Int(0x0020)), // Nonsymbolic
+            (b"Flags".to_vec(), PdfObj::Int(0x0004)), // Symbolic
             (
                 b"FontBBox".to_vec(),
                 PdfObj::Array(bbox.iter().map(|&v| PdfObj::Real(v)).collect()),
@@ -2616,9 +2583,6 @@ fn build_type42_font(writer: &mut PdfWriter, usage: &FontUsage, fonts: &FontData
         writer.add_object(&PdfObj::Dict(entries))
     };
 
-    // Build Encoding with Differences
-    let encoding_obj = build_encoding_differences(fonts, encoding, first_char, last_char);
-
     // Build Font dict with TrueType subtype
     let mut font_entries: Vec<(Vec<u8>, PdfObj)> = vec![
         (b"Type".to_vec(), PdfObj::name("Font")),
@@ -2630,9 +2594,6 @@ fn build_type42_font(writer: &mut PdfWriter, usage: &FontUsage, fonts: &FontData
         (b"FontDescriptor".to_vec(), PdfObj::Ref(descriptor_ref)),
     ];
 
-    if let Some(enc) = encoding_obj {
-        font_entries.push((b"Encoding".to_vec(), enc));
-    }
     if let Some(tu_ref) = tounicode_ref {
         font_entries.push((b"ToUnicode".to_vec(), PdfObj::Ref(tu_ref)));
     }
@@ -2682,7 +2643,7 @@ pub fn glyph_widths(usage: &FontUsage, fonts: &FontData) -> (HashMap<u16, i32>, 
                 return (widths, Some(TRUETYPE_GLYPH_TO_TEXT));
             }
             None => concatenate_sfnts(fonts, font)
-                .map(|data| type42_widths(fonts, font, &data, codes))
+                .map(|data| type42_widths(&data, &type42_gids(fonts, usage, codes)))
                 .unwrap_or_default(),
         },
         _ => HashMap::new(),
@@ -2802,5 +2763,43 @@ mod subr_scan_tests {
         let subrs = vec![vec![11u8], vec![139 + 2, 10, 11], vec![11]];
         let glyph = vec![139u8, 139, 13, 139 + 1, 10, 14]; // 1 callsubr
         assert_eq!(compute_used_subrs(&[glyph], &subrs), HashSet::from([1, 2]));
+    }
+}
+
+#[cfg(test)]
+mod symbolic_cmap_tests {
+    use super::*;
+
+    /// The codes `cmap` maps, read through its subtable number `keep` alone.
+    fn read(cmap: &[u8], keep: usize) -> HashMap<u32, u16> {
+        let mut cmap = cmap.to_vec();
+        // A platform no reader knows hides the other subtable.
+        let other = 4 + 8 * (1 - keep);
+        cmap[other..other + 2].copy_from_slice(&9u16.to_be_bytes());
+        let font = assemble_truetype(&[(b"cmap", cmap)]);
+        let (map, unicode) = truetype::parse_cmap_with_info(&font);
+        assert!(!unicode);
+        map
+    }
+
+    /// Both subtables lead each code to its glyph, one by the code and one
+    /// by 0xF000 plus the code, and leave out the codes between.
+    #[test]
+    fn both_subtables_map_every_code() {
+        for codes in [
+            vec![(65u16, 300u16), (66, 2), (70, 65535)],
+            vec![(0, 1), (255, 2)],
+            vec![(7, 9)],
+        ] {
+            let cmap = symbolic_cmap(&codes.iter().copied().collect());
+            let expect = |base: u32| -> HashMap<u32, u16> {
+                codes
+                    .iter()
+                    .map(|&(c, g)| (base + u32::from(c), g))
+                    .collect()
+            };
+            assert_eq!(read(&cmap, 0), expect(0));
+            assert_eq!(read(&cmap, 1), expect(0xF000));
+        }
     }
 }

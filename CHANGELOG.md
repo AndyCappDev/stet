@@ -28,6 +28,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Type 42 text in PDF output is readable.** PostScript finds a TrueType
+  glyph through the font's `CharStrings` and never reads the TrueType
+  `cmap` table, which pdftops, for one, leaves out. stet embedded the font
+  as it was, and readers, with no way from a character to its glyph, drew
+  boxes. The embedded font now has a `cmap` made from `CharStrings`, so it
+  draws what the page draws, `.notdef` and its width included, whatever the
+  glyphs are called. A Type 42 font that keeps its outlines in
+  `GlyphDirectory`, as PScript5 writes them, is embedded with them; its
+  text was missing.
 - **`makefont` applies its matrix after the font's own.** It applied it
   before, so a translation all but vanished — `[10 0 0 10 3 5] makefont`
   moved the glyphs by 0.003 and 0.005 points, not 3 and 5 — and a font
