@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A Type 0 CIDFont without subroutines draws when it says so with
+  zeros.** `/SubrCount 0` with `/SDBytes 0` raised `invalidfont`.
 - **`glyphshow` by name on TrueType fonts, and `.notdef` for a missing
   glyph.** `glyphshow` raised `invalidfont` for every Type 42 font, whose
   `CharStrings` hold glyph indices rather than charstrings, and

@@ -120,6 +120,10 @@ pub fn subrs(
     sd_bytes: usize,
     subr_count: usize,
 ) -> Result<Vec<Vec<u8>>, String> {
+    // A font without subroutines has no map, and may say so with zeros.
+    if subr_count == 0 {
+        return Ok(Vec::new());
+    }
     if sd_bytes == 0 || sd_bytes > MAX_OFFSET_BYTES {
         return Err(format!("CIDFont: SDBytes {sd_bytes} out of range"));
     }
@@ -211,5 +215,8 @@ mod tests {
         assert!(subrs(&d, 0, 1, 100).is_err());
         assert!(subrs(&d, 0, 1, usize::MAX).is_err());
         assert!(subrs(&d, 0, 0, 1).is_err());
+        // No subroutines, no table.
+        assert_eq!(subrs(&d, 0, 0, 0).unwrap(), Vec::<Vec<u8>>::new());
+        assert_eq!(subrs(&d, 100, 1, 0).unwrap(), Vec::<Vec<u8>>::new());
     }
 }
