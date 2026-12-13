@@ -318,6 +318,7 @@ impl Type1CidFont {
         if let Some(m) = &fd.font_matrix {
             glyph.path = glyph.path.transform(m);
             (glyph.width_x, glyph.width_y) = m.transform_delta(glyph.width_x, glyph.width_y);
+            (glyph.lsb_x, glyph.lsb_y) = m.transform_point(glyph.lsb_x, glyph.lsb_y);
         }
         Ok(Some(glyph))
     }

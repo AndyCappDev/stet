@@ -28,6 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A font's `Metrics` is read as the PLRM defines it** (5.9.2). A
+  two-number entry is the left side bearing and the width, and a
+  four-number one the two as vectors; stet took the side bearing for the
+  width in the first, and moved no glyph to a new side bearing. TrueType
+  fonts and CIDFonts use their `Metrics` too, as Ghostscript's `eps2write`
+  expects of the TrueType fonts it writes. The keys are character names
+  (CIDs in a CIDFont): an entry under a character code no longer counts.
+  An entry of any other form raises `typecheck` or `rangecheck`.
+- **PDF output keeps the spacing a `Metrics` gives.** Text was spaced by
+  the font's own widths.
 - **`<< /a 1 /a 2 >>` gives `a` its first value**, as the PLRM's
   definition of `>>` does; stet kept the last.
 - **Composite fonts nest.** A Type 0 font may have Type 0 fonts among its

@@ -41,8 +41,8 @@ impl<'a> FontData<'a> {
         self.names.find(name)
     }
 
-    /// The metrics a show gave `cid` of `cidfont` through its `Metrics2` or
-    /// `CDevProc`.
+    /// The metrics a show gave `cid` of `cidfont` through its `Metrics`,
+    /// `Metrics2` or `CDevProc`.
     pub fn cid_metrics(&self, cidfont: &Arc<FrozenDict>, cid: u16) -> Option<CidGlyphMetrics> {
         self.fonts.cid_metrics(cidfont, u32::from(cid))
     }

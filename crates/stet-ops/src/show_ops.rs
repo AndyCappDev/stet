@@ -887,7 +887,7 @@ fn render_glyphshow(
     // show `.notdef` for a name they have no glyph for (PLRM, `glyphshow`).
     let font = OutlineFont::current(ctx)?;
     let glyph = font
-        .glyph(ctx, glyph_name_id, None)?
+        .glyph(ctx, glyph_name_id)?
         .ok_or(PsError::InvalidFont)?;
 
     // Inverse-transform device-space current_point to user space
@@ -898,14 +898,13 @@ fn render_glyphshow(
     let (paint_type, stroke_width_dev) = get_paint_info(ctx, font_entity, &font.glyph_space, &ctm);
 
     if !glyph.segments.is_empty() {
-        let user_path = transform_segments(&glyph.segments, &font.glyph_space, cur_x, cur_y);
+        let (gx, gy) = glyph.place.origin(&font.glyph_space, (cur_x, cur_y));
+        let user_path = transform_segments(&glyph.segments, &font.glyph_space, gx, gy);
         let device_path = ctm_transform_path(&user_path, &ctm);
         push_glyph_element(ctx, device_path, paint_type, stroke_width_dev);
     }
 
-    let (wx, wy) = font
-        .glyph_space
-        .transform_delta(glyph.width.0, glyph.width.1);
+    let (wx, wy) = glyph.place.advance(&font.glyph_space);
     record_glyphshow(
         ctx,
         font_entity,
@@ -963,8 +962,6 @@ struct FontInfo {
     /// `/WeightVector`. The charstrings of such a font carry every master's
     /// coordinates and blend them by these weights.
     weight_vector: Option<Vec<f64>>,
-    /// Optional Metrics dict entity for width overrides (PLRM 5.9.2, used by dvips)
-    metrics_entity: Option<EntityId>,
 }
 
 /// The `/WeightVector` of a multiple master font, or `None` for any other
@@ -1059,15 +1056,6 @@ fn get_font_info(ctx: &Context) -> Result<FontInfo, PsError> {
         })
         .unwrap_or(4) as usize;
 
-    // Metrics dict (optional, used by dvips for width overrides)
-    let metrics_entity = ctx
-        .dicts
-        .get(font_entity, &DictKey::Name(ctx.name_cache.n_metrics))
-        .and_then(|obj| match obj.value {
-            PsValue::Dict(e) => Some(e),
-            _ => None,
-        });
-
     Ok(FontInfo {
         font_entity,
         font_matrix,
@@ -1077,7 +1065,6 @@ fn get_font_info(ctx: &Context) -> Result<FontInfo, PsError> {
         subrs_len,
         len_iv,
         weight_vector: get_weight_vector(ctx, font_entity),
-        metrics_entity,
     })
 }
 
@@ -1133,37 +1120,67 @@ fn run_type1_charstring(
     )
 }
 
-/// The width a `Metrics` dictionary gives glyph `name`, shown with
-/// character code `code`, in glyph space (PLRM 5.9.2). dvips keys its
-/// entries by character code, which is looked up first.
-fn metrics_width(
-    ctx: &Context,
-    metrics: EntityId,
-    name: stet_core::object::NameId,
-    code: Option<u8>,
-) -> Option<f64> {
-    let entry = code
-        .and_then(|c| ctx.dicts.get(metrics, &DictKey::Int(c as i64)))
-        .or_else(|| ctx.dicts.get(metrics, &DictKey::Name(name)))?;
+/// A glyph's entry in a font's or CIDFont's `Metrics` dictionary, in the
+/// font's glyph space.
+struct MetricsEntry {
+    /// The glyph's width w0.
+    width: (f64, f64),
+    /// Its left side bearing: where its left side bearing point goes (PLRM
+    /// 5.4). `None` when the entry leaves the glyph's own.
+    side_bearing: Option<(f64, f64)>,
+}
 
-    // PLRM formats: wx | [wx wy] | [llx lly wx wy]
-    match entry.value {
-        PsValue::Int(v) => Some(v as f64),
-        PsValue::Real(v) => Some(v),
-        PsValue::Array { entity, start, len } => {
-            let elems = ctx.arrays.get(entity, start, len);
-            if len == 4 {
-                // [llx lly wx wy] — width is element 2
-                elems[2].as_f64()
-            } else if len >= 2 {
-                // [wx wy]
-                elems[0].as_f64()
-            } else {
-                None
-            }
-        }
+/// The `Metrics` dictionary of font or CIDFont `font`.
+fn metrics_dict(ctx: &Context, font: EntityId) -> Option<EntityId> {
+    match ctx
+        .dicts
+        .get(font, &DictKey::Name(ctx.name_cache.n_metrics))?
+        .value
+    {
+        PsValue::Dict(e) => Some(e),
         _ => None,
     }
+}
+
+/// The entry `metrics`, a `Metrics` dictionary, has for glyph `key`: a
+/// character name in a base font, a CID in a CIDFont. It is a number, `wx`,
+/// or an array `[sbx wx]` or `[sbx sby wx wy]` (PLRM 5.9.2); anything else
+/// raises `typecheck`, and an array of another length `rangecheck`, as in
+/// Ghostscript.
+fn metrics_entry(
+    ctx: &Context,
+    metrics: EntityId,
+    key: DictKey,
+) -> Result<Option<MetricsEntry>, PsError> {
+    let Some(entry) = ctx.dicts.get(metrics, &key) else {
+        return Ok(None);
+    };
+    if let Some(wx) = entry.as_f64() {
+        return Ok(Some(MetricsEntry {
+            width: (wx, 0.0),
+            side_bearing: None,
+        }));
+    }
+    let (PsValue::Array { entity, start, len } | PsValue::PackedArray { entity, start, len }) =
+        entry.value
+    else {
+        return Err(PsError::TypeCheck);
+    };
+    let number = |i: u32| {
+        ctx.arrays
+            .get_element(entity, start + i)
+            .as_f64()
+            .ok_or(PsError::TypeCheck)
+    };
+    let (side_bearing, width) = match len {
+        2 => ((number(0)?, 0.0), (number(1)?, 0.0)),
+        4 => ((number(0)?, number(1)?), (number(2)?, number(3)?)),
+        _ => return Err(PsError::RangeCheck),
+    };
+    Ok(Some(MetricsEntry {
+        width,
+        side_bearing: Some(side_bearing),
+    }))
 }
 
 /// How a base font describes its glyphs, each under a name in its
@@ -1193,16 +1210,24 @@ struct OutlineFont {
     glyph_space: Matrix,
     encoding: Option<EntityId>,
     char_strings: Option<EntityId>,
+    /// Its `Metrics` dictionary, in the glyph space its `FontMatrix` maps.
     metrics: Option<EntityId>,
+    /// How many units of `glyph_space` make one of that space: a Type 42
+    /// font's units per em, since its outlines are kept in font units; 1
+    /// otherwise.
+    units: f64,
 }
 
 /// A glyph of an [`OutlineFont`].
 struct OutlineGlyph {
     /// Its outline, in glyph space.
     segments: Arc<Vec<PathSegment>>,
-    /// How far it moves the current point, in glyph space: the width a
-    /// `Metrics` entry gives it, else its own.
-    width: (f64, f64),
+    /// Where it is drawn and how far it moves the current point: as its
+    /// `Metrics` entry says, else as the glyph itself does.
+    place: Placement,
+    /// Whether a PDF font holding the glyph draws it and advances past it as
+    /// `place` says. PDF has no `Metrics`, and takes the glyph's own.
+    pdf_advances: bool,
 }
 
 impl OutlineFont {
@@ -1224,7 +1249,8 @@ impl OutlineFont {
                     glyph_space: info.font_matrix,
                     encoding: Some(info.encoding_entity),
                     char_strings: Some(info.charstrings_entity),
-                    metrics: info.metrics_entity,
+                    metrics: metrics_dict(ctx, entity),
+                    units: 1.0,
                     kind: OutlineKind::Type2(info),
                 })
             }
@@ -1250,8 +1276,8 @@ impl OutlineFont {
                     glyph_space,
                     encoding,
                     char_strings: dict_entry(ctx.name_cache.n_char_strings),
-                    // stet has never applied `Metrics` to a Type 42 font.
-                    metrics: None,
+                    metrics: metrics_dict(ctx, entity),
+                    units: upm,
                     kind: OutlineKind::Type42 {
                         sfnt,
                         glyph_directory,
@@ -1266,7 +1292,8 @@ impl OutlineFont {
                     glyph_space: info.font_matrix,
                     encoding: Some(info.encoding_entity),
                     char_strings: Some(info.charstrings_entity),
-                    metrics: info.metrics_entity,
+                    metrics: metrics_dict(ctx, entity),
+                    units: 1.0,
                     kind: OutlineKind::Type1 { info, subrs },
                 })
             }
@@ -1289,8 +1316,7 @@ impl OutlineFont {
         }
     }
 
-    /// The glyph named `name`, shown with character code `code` if a show
-    /// operator gave one. A name the font has no glyph for shows its
+    /// The glyph named `name`. A name the font has no glyph for shows its
     /// `.notdef` glyph (PLRM, `glyphshow`; Ghostscript does the same for
     /// `show`), and a Type 42 font with no `.notdef` entry its glyph 0, the
     /// one TrueType reserves for it. `None` when a charstring font has
@@ -1299,9 +1325,8 @@ impl OutlineFont {
         &self,
         ctx: &mut Context,
         name: stet_core::object::NameId,
-        code: Option<u8>,
     ) -> Result<Option<OutlineGlyph>, PsError> {
-        let Some((segments, mut width)) = (match &self.kind {
+        let Some((segments, width)) = (match &self.kind {
             OutlineKind::Type42 {
                 sfnt,
                 glyph_directory,
@@ -1310,13 +1335,106 @@ impl OutlineFont {
         }) else {
             return Ok(None);
         };
-        if let Some(w) = self
-            .metrics
-            .and_then(|metrics| metrics_width(ctx, metrics, name, code))
+        let mut place = Placement::at_current_point(width);
+        let mut pdf_advances = true;
+        if let Some(metrics) = self.metrics
+            && let Some(entry) = metrics_entry(ctx, metrics, DictKey::Name(name))?
         {
-            width = (w, 0.0);
+            let units = self.units;
+            place.advance = (entry.width.0 * units, entry.width.1 * units);
+            if let Some((sbx, sby)) = entry.side_bearing {
+                let own = self.side_bearing(ctx, name, &segments)?;
+                place.offset = (sbx * units - own.0, sby * units - own.1);
+            }
+            // `/Widths` holds whole thousandths of an em.
+            let em = match self.kind {
+                OutlineKind::Type42 { .. } => units,
+                _ => 1000.0,
+            };
+            let near = |a: f64, b: f64| (a - b).abs() <= em / 2000.0;
+            pdf_advances = near(place.advance.0, width.0)
+                && near(place.advance.1, width.1)
+                && near(place.offset.0, 0.0)
+                && near(place.offset.1, 0.0);
         }
-        Ok(Some(OutlineGlyph { segments, width }))
+        Ok(Some(OutlineGlyph {
+            segments,
+            place,
+            pdf_advances,
+        }))
+    }
+
+    /// The left side bearing the glyph named `name`, with outline
+    /// `segments`, has of its own, in glyph space. "The exact interpretation
+    /// of the left sidebearing depends on details of the font technology"
+    /// (PLRM 5.4): a Type 1 charstring states it, in `hsbw` or `sbw`; a Type
+    /// 2 charstring has none, and starts at the origin instead; in a
+    /// TrueType font it is the left edge of the outline.
+    fn side_bearing(
+        &self,
+        ctx: &Context,
+        name: stet_core::object::NameId,
+        segments: &[PathSegment],
+    ) -> Result<(f64, f64), PsError> {
+        match &self.kind {
+            OutlineKind::Type1 { info, subrs } => {
+                let Some((_, charstring)) = self.charstring(ctx, name) else {
+                    return Ok((0.0, 0.0));
+                };
+                let result = run_type1_charstring(ctx, info, subrs, &charstring)
+                    .map_err(|_| PsError::InvalidFont)?;
+                Ok((result.lsb_x, result.lsb_y))
+            }
+            OutlineKind::Type2(_) => Ok((0.0, 0.0)),
+            OutlineKind::Type42 { .. } => Ok((outline_bbox(segments)[0], 0.0)),
+        }
+    }
+
+    /// Whether a PDF font shows every glyph of `bytes` where `show` does
+    /// ([`OutlineGlyph::pdf_advances`]), so one Text element can hold them.
+    /// A glyph that fails to build is left for the show itself to report.
+    fn pdf_advances(&self, ctx: &mut Context, bytes: &[u8]) -> bool {
+        self.metrics.is_none()
+            || bytes.iter().all(|&byte| {
+                let glyph = self
+                    .encoded(ctx, byte)
+                    .and_then(|name| self.glyph(ctx, name).ok().flatten());
+                glyph.is_none_or(|g| g.pdf_advances)
+            })
+    }
+
+    /// The charstring of the glyph shown for `name`, and the name it is
+    /// found by: `name` itself, or `.notdef` when the font lacks it. `None`
+    /// when that entry is absent or not a string.
+    fn charstring(
+        &self,
+        ctx: &Context,
+        name: stet_core::object::NameId,
+    ) -> Option<(stet_core::object::NameId, Vec<u8>)> {
+        let name = self.glyph_name(ctx, name)?;
+        match ctx
+            .dicts
+            .get(self.char_strings?, &DictKey::Name(name))?
+            .value
+        {
+            PsValue::String { entity, start, len } => {
+                Some((name, ctx.strings.get(entity, start, len).to_vec()))
+            }
+            _ => None,
+        }
+    }
+
+    /// `name`, or `.notdef` when the font's `CharStrings` lacks it.
+    fn glyph_name(
+        &self,
+        ctx: &Context,
+        name: stet_core::object::NameId,
+    ) -> Option<stet_core::object::NameId> {
+        let known = ctx
+            .dicts
+            .get(self.char_strings?, &DictKey::Name(name))
+            .is_some();
+        Some(if known { name } else { ctx.name_cache.n_notdef })
     }
 
     /// The outline and width of a Type 1 or Type 2 glyph, built once and
@@ -1327,14 +1445,8 @@ impl OutlineFont {
         ctx: &mut Context,
         name: stet_core::object::NameId,
     ) -> Result<Option<(Arc<Vec<PathSegment>>, (f64, f64))>, PsError> {
-        let Some(char_strings) = self.char_strings else {
+        let Some(name) = self.glyph_name(ctx, name) else {
             return Ok(None);
-        };
-        let notdef = ctx.name_cache.n_notdef;
-        let name = if ctx.dicts.get(char_strings, &DictKey::Name(name)).is_some() {
-            name
-        } else {
-            notdef
         };
         if let Some(cg) = ctx
             .glyph_caches
@@ -1343,14 +1455,9 @@ impl OutlineFont {
         {
             return Ok(Some((Arc::clone(&cg.segments), (cg.width_x, cg.width_y))));
         }
-        let Some(PsValue::String { entity, start, len }) = ctx
-            .dicts
-            .get(char_strings, &DictKey::Name(name))
-            .map(|o| o.value)
-        else {
+        let Some((name, charstring)) = self.charstring(ctx, name) else {
             return Ok(None);
         };
-        let charstring = ctx.strings.get(entity, start, len).to_vec();
         let (path, width) = match &self.kind {
             OutlineKind::Type1 { info, subrs } => {
                 let result = run_type1_charstring(ctx, info, subrs, &charstring)
@@ -1531,16 +1638,17 @@ fn render_show(
         });
     }
 
-    // Determine if this is a spacing-adjusted show (ashow/widthshow/awidthshow)
-    let is_adjusted = extra_ax != 0.0 || extra_ay != 0.0 || width_char >= 0;
+    let font = OutlineFont::current(ctx)?;
 
-    // For plain show: emit one Text for the whole string (Widths handle spacing)
-    // For adjusted show: emit per-character Text inside the loop
+    // A show that adds spacing (ashow, widthshow, awidthshow), or whose font
+    // places a glyph by `Metrics`, gives each glyph a Text element at its
+    // own position, inside the loop. Any other gives one for the whole
+    // string, which a PDF font's Widths advance through as the show does.
+    let is_adjusted =
+        extra_ax != 0.0 || extra_ay != 0.0 || width_char >= 0 || !font.pdf_advances(ctx, bytes);
     if !is_adjusted {
         emit_text_element(ctx, bytes.to_vec(), font_entity, font_type, None);
     }
-
-    let font = OutlineFont::current(ctx)?;
 
     // Inverse-transform device-space current_point to user space for advancement math
     let (dev_cpx, dev_cpy) = ctx.gstate.current_point.ok_or(PsError::NoCurrentPoint)?;
@@ -1551,34 +1659,30 @@ fn render_show(
     let (paint_type, stroke_width_dev) = get_paint_info(ctx, font.entity, &font.glyph_space, &ctm);
 
     for &byte in bytes {
-        // For adjusted shows: emit per-character Text with exact device position
-        if is_adjusted {
-            let (dev_x, dev_y) = ctm.transform_point(cur_x, cur_y);
-            emit_text_element(
-                ctx,
-                vec![byte],
-                font_entity,
-                font_type,
-                Some((dev_x, dev_y)),
-            );
-        }
-        let Some(glyph_name_id) = font.encoded(ctx, byte) else {
-            continue;
+        let glyph = match font.encoded(ctx, byte) {
+            Some(name) => font.glyph(ctx, name)?.map(|glyph| (name, glyph)),
+            None => None,
         };
-        let Some(glyph) = font.glyph(ctx, glyph_name_id, Some(byte))? else {
+        let (gx, gy) = match &glyph {
+            Some((_, glyph)) => glyph.place.origin(&font.glyph_space, (cur_x, cur_y)),
+            None => (cur_x, cur_y),
+        };
+        if is_adjusted {
+            let at = ctm.transform_point(gx, gy);
+            emit_text_element(ctx, vec![byte], font_entity, font_type, Some(at));
+        }
+        let Some((glyph_name_id, glyph)) = glyph else {
             continue;
         };
 
         // Transform glyph path: glyph space → user space (FontMatrix), then → device space (CTM)
         if !glyph.segments.is_empty() {
-            let user_path = transform_segments(&glyph.segments, &font.glyph_space, cur_x, cur_y);
+            let user_path = transform_segments(&glyph.segments, &font.glyph_space, gx, gy);
             let device_path = ctm_transform_path(&user_path, &ctm);
             push_glyph_element(ctx, device_path, paint_type, stroke_width_dev);
         }
 
-        let (wx, wy) = font
-            .glyph_space
-            .transform_delta(glyph.width.0, glyph.width.1);
+        let (wx, wy) = glyph.place.advance(&font.glyph_space);
         text_record::record_glyph(
             ctx,
             text_record::Glyph {
@@ -1620,7 +1724,6 @@ struct Type2Info {
     nominal_width_x: f64,
     local_subrs: Vec<Vec<u8>>,
     global_subrs: Vec<Vec<u8>>,
-    metrics_entity: Option<EntityId>,
 }
 
 /// Extract Type 2 specific font info from a CFF font dictionary.
@@ -1721,15 +1824,6 @@ fn get_type2_info(ctx: &Context, font_entity: EntityId) -> Result<Type2Info, PsE
             .collect();
     }
 
-    // Metrics dict (optional)
-    let metrics_entity = ctx
-        .dicts
-        .get(font_entity, &DictKey::Name(ctx.name_cache.n_metrics))
-        .and_then(|obj| match obj.value {
-            PsValue::Dict(e) => Some(e),
-            _ => None,
-        });
-
     Ok(Type2Info {
         font_matrix,
         encoding_entity,
@@ -1738,7 +1832,6 @@ fn get_type2_info(ctx: &Context, font_entity: EntityId) -> Result<Type2Info, PsE
         nominal_width_x,
         local_subrs,
         global_subrs,
-        metrics_entity,
     })
 }
 
@@ -2265,7 +2358,8 @@ fn show_base_run(
 
 /// A glyph a CID show set, for its Text element.
 struct PlacedGlyph {
-    /// The current point it was shown at, in device space.
+    /// Where a PDF font shows it from ([`Placement::pdf_origin`]), in device
+    /// space.
     origin: (f64, f64),
     /// Whether a PDF font advances past it as the interpreter did.
     pdf_advances: bool,
@@ -2390,7 +2484,10 @@ fn render_composite_truetype_cids(
         let glyph = tt.glyph(ctx, cidfont_entity, cid);
         let place = cid_metrics.place(ctx, cid, (glyph.width_x, 0.0), &glyph.segments, upm)?;
         placed.push(PlacedGlyph {
-            origin: ctm.transform_point(*cur_x, *cur_y),
+            origin: {
+                let (x, y) = place.pdf_origin(&combined_fm, (*cur_x, *cur_y));
+                ctm.transform_point(x, y)
+            },
             pdf_advances: cid_metrics.pdf_advances(&place),
         });
         if !glyph.segments.is_empty() {
@@ -2471,12 +2568,13 @@ fn record_cid_glyph(
     );
 }
 
-/// A CIDFont's metric overrides (PLRM 5.9.2), which give its glyphs their
-/// writing-mode-1 metrics: `Metrics2`, an entry `[w1x w1y vx vy]` per CID,
-/// and `CDevProc`, a procedure that may change any glyph's metrics in
-/// either writing mode.
+/// A CIDFont's metric overrides (PLRM 5.9.2): `Metrics`, which gives a CID
+/// other writing-mode-0 metrics ([`metrics_entry`]); `Metrics2`, its
+/// writing-mode-1 metrics, an entry `[w1x w1y vx vy]` per CID; and
+/// `CDevProc`, a procedure that may change any glyph's metrics in either
+/// writing mode.
 ///
-/// A glyph with neither has only its mode-0 metrics, and "if a font
+/// A glyph with neither of the last two has only its mode-0 metrics, and "if a font
 /// contains only one set of metrics, the WMode parameter is ignored" (PLRM
 /// 5.4): it is drawn from the current point and advances by its width in
 /// writing mode 1 too. Ghostscript does the same. Adobe's CJK CIDFonts
@@ -2485,15 +2583,17 @@ fn record_cid_glyph(
 struct CidMetrics {
     cidfont: EntityId,
     wmode: i32,
+    metrics: Option<EntityId>,
     metrics2: Option<EntityId>,
     cdevproc: Option<PsObject>,
 }
 
-/// Where a CIDFont glyph is drawn, relative to the current point, and how
-/// far it moves the current point, in stet's glyph units.
+/// Where a glyph is drawn, relative to the current point, and how far it
+/// moves the current point, in stet's glyph units.
 #[derive(Debug, Clone, Copy)]
 struct Placement {
-    /// Origin 0 from the current point: −v when set vertically, else zero.
+    /// Origin 0 from the current point: −v when set vertically; else how far
+    /// a `Metrics` entry moves the glyph's left side bearing point, or zero.
     offset: (f64, f64),
     /// w1 when set vertically, else w0.
     advance: (f64, f64),
@@ -2503,6 +2603,15 @@ struct Placement {
 }
 
 impl Placement {
+    /// A glyph drawn from the current point, which it moves by `advance`.
+    fn at_current_point(advance: (f64, f64)) -> Self {
+        Self {
+            offset: (0.0, 0.0),
+            advance,
+            vertical: false,
+        }
+    }
+
     /// Where to draw the outline of a glyph whose current point is
     /// `current`, with `glyph_space` mapping glyph units to user space.
     fn origin(&self, glyph_space: &Matrix, current: (f64, f64)) -> (f64, f64) {
@@ -2513,6 +2622,16 @@ impl Placement {
     /// The advance in user space.
     fn advance(&self, glyph_space: &Matrix) -> (f64, f64) {
         glyph_space.transform_delta(self.advance.0, self.advance.1)
+    }
+
+    /// Where a PDF font shows the glyph from: origin 0, except that a
+    /// vertical font applies v itself, from its `/W2`.
+    fn pdf_origin(&self, glyph_space: &Matrix, current: (f64, f64)) -> (f64, f64) {
+        if self.vertical {
+            current
+        } else {
+            self.origin(glyph_space, current)
+        }
     }
 }
 
@@ -2527,6 +2646,7 @@ impl CidMetrics {
         Self {
             cidfont,
             wmode,
+            metrics: metrics_dict(ctx, cidfont),
             metrics2: get(b"Metrics2").and_then(|o| match o.value {
                 PsValue::Dict(d) => Some(d),
                 _ => None,
@@ -2545,10 +2665,13 @@ impl CidMetrics {
     /// in writing mode 1 and has mode-1 metrics; a vertical PDF font
     /// advances only down the column, so a glyph set with its mode-0
     /// metrics (`Metrics2` lacks it and there is no `CDevProc`), or whose
-    /// w1 has an x part, is not advanced past as shown.
+    /// w1 has an x part, is not advanced past as shown. A horizontal one
+    /// advances only along the line, from where it draws the glyph, so a
+    /// glyph `Metrics` moves, or gives a y width, is not either.
     fn pdf_advances(&self, place: &Placement) -> bool {
         if self.wmode != 1 || !self.has_vertical() {
-            return true;
+            return self.metrics.is_none()
+                || (place.offset == (0.0, 0.0) && place.advance.1 == 0.0);
         }
         place.vertical && place.advance.0 == 0.0
     }
@@ -2568,14 +2691,26 @@ impl CidMetrics {
         outline: &[PathSegment],
         units: f64,
     ) -> Result<Placement, PsError> {
-        if !self.has_vertical() {
-            return Ok(Placement {
-                offset: (0.0, 0.0),
-                advance: w0,
-                vertical: false,
-            });
+        let entry = match self.metrics {
+            Some(dict) => metrics_entry(ctx, dict, DictKey::Int(i64::from(cid)))?,
+            None => None,
+        };
+        if entry.is_none() && !self.has_vertical() {
+            return Ok(Placement::at_current_point(w0));
         }
-        let w0 = [w0.0 / units, w0.1 / units];
+        let (w0, moved) = match entry {
+            Some(entry) => {
+                let moved = match entry.side_bearing {
+                    Some((sbx, sby)) => {
+                        let own = cid_side_bearing(ctx, self.cidfont, cid, outline)?;
+                        [sbx - own.0 / units, sby - own.1 / units]
+                    }
+                    None => [0.0; 2],
+                };
+                ([entry.width.0, entry.width.1], moved)
+            }
+            None => ([w0.0 / units, w0.1 / units], [0.0; 2]),
+        };
         let metrics2 = match self.metrics2 {
             Some(dict) => metrics2_entry(ctx, dict, cid)?,
             None => None,
@@ -2585,11 +2720,23 @@ impl CidMetrics {
                 // `setcachedevice2`'s operands: without a Metrics2 entry,
                 // w1 is w0 and v is zero (Ghostscript's `zchar_set_cache`).
                 let [llx, lly, urx, ury] = outline_bbox(outline).map(|v| v / units);
+                let [dx, dy] = moved;
                 let (w1, v) = metrics2.unwrap_or((w0, [0.0, 0.0]));
                 let r = call_cdevproc(
                     ctx,
                     proc,
-                    [w0[0], w0[1], llx, lly, urx, ury, w1[0], w1[1], v[0], v[1]],
+                    [
+                        w0[0],
+                        w0[1],
+                        llx + dx,
+                        lly + dy,
+                        urx + dx,
+                        ury + dy,
+                        w1[0],
+                        w1[1],
+                        v[0],
+                        v[1],
+                    ],
                     cid,
                 )?;
                 CidGlyphMetrics {
@@ -2613,12 +2760,37 @@ impl CidMetrics {
                 vertical: true,
             },
             _ => Placement {
-                offset: (0.0, 0.0),
+                offset: scale(moved),
                 advance: scale(metrics.w0),
                 vertical: false,
             },
         })
     }
+}
+
+/// The left side bearing CID `cid` of `cidfont`, with outline `outline`, has
+/// of its own, in the outline's units: see [`OutlineFont::side_bearing`].
+fn cid_side_bearing(
+    ctx: &Context,
+    cidfont: EntityId,
+    cid: i32,
+    outline: &[PathSegment],
+) -> Result<(f64, f64), PsError> {
+    let has_sfnts = ctx
+        .names
+        .find(b"sfnts")
+        .is_some_and(|id| ctx.dicts.get(cidfont, &DictKey::Name(id)).is_some());
+    if has_sfnts {
+        return Ok((outline_bbox(outline)[0], 0.0));
+    }
+    let Some(CidGlyphSource::Type1(font)) = CidGlyphSource::of(ctx, cidfont)? else {
+        return Ok((0.0, 0.0));
+    };
+    let glyph = match font.glyph(ctx, cid)? {
+        None => font.glyph(ctx, 0)?,
+        glyph => glyph,
+    };
+    Ok(glyph.map_or((0.0, 0.0), |g| (g.lsb_x, g.lsb_y)))
 }
 
 /// A glyph's writing-mode-1 width w1 and its vector v from origin 0 to
@@ -3144,7 +3316,10 @@ fn render_composite_cff_cids(
             });
         let place = cid_metrics.place(ctx, cid, (width_x, width_y), &segments, 1.0)?;
         placed.push(PlacedGlyph {
-            origin: ctm.transform_point(*cur_x, *cur_y),
+            origin: {
+                let (x, y) = place.pdf_origin(&combined_fm, (*cur_x, *cur_y));
+                ctm.transform_point(x, y)
+            },
             pdf_advances: cid_metrics.pdf_advances(&place),
         });
 
@@ -4142,12 +4317,10 @@ fn measure_string_width(ctx: &mut Context, bytes: &[u8]) -> Result<(f64, f64), P
         let Some(name) = font.encoded(ctx, byte) else {
             continue;
         };
-        let Some(glyph) = font.glyph(ctx, name, Some(byte))? else {
+        let Some(glyph) = font.glyph(ctx, name)? else {
             continue;
         };
-        let (wx, wy) = font
-            .glyph_space
-            .transform_delta(glyph.width.0, glyph.width.1);
+        let (wx, wy) = glyph.place.advance(&font.glyph_space);
         total_wx += wx;
         total_wy += wy;
     }
@@ -4198,14 +4371,15 @@ fn render_charpath(ctx: &mut Context, bytes: &[u8]) -> Result<(), PsError> {
         let Some(name) = font.encoded(ctx, byte) else {
             continue;
         };
-        let Some(glyph) = font.glyph(ctx, name, Some(byte))? else {
+        let Some(glyph) = font.glyph(ctx, name)? else {
             continue;
         };
-        let segments = glyph.segments;
+        let segments = &glyph.segments;
 
         // Append device-space glyph path to current path
         if !segments.is_empty() {
-            let user_path = transform_segments(&segments, &font.glyph_space, cur_x, cur_y);
+            let (gx, gy) = glyph.place.origin(&font.glyph_space, (cur_x, cur_y));
+            let user_path = transform_segments(segments, &font.glyph_space, gx, gy);
             let device_path = ctm_transform_path(&user_path, &ctm);
             // Per PLRM: consecutive movetos replace the previous one.
             // If the glyph path starts with MoveTo and the current path's last
@@ -4221,9 +4395,7 @@ fn render_charpath(ctx: &mut Context, bytes: &[u8]) -> Result<(), PsError> {
             }
         }
 
-        let (wx, wy) = font
-            .glyph_space
-            .transform_delta(glyph.width.0, glyph.width.1);
+        let (wx, wy) = glyph.place.advance(&font.glyph_space);
         cur_x += wx;
         cur_y += wy;
     }
@@ -4713,36 +4885,29 @@ fn render_show_displaced(
     let (paint_type, stroke_width_dev) = get_paint_info(ctx, font.entity, &font.glyph_space, &ctm);
 
     for (i, &byte) in bytes.iter().enumerate() {
-        // Emit per-character Text element for PDF (exact device-space position)
-        let (dev_x, dev_y) = ctm.transform_point(cur_x, cur_y);
-        emit_text_element(
-            ctx,
-            vec![byte],
-            font_entity_check,
-            font_type,
-            Some((dev_x, dev_y)),
-        );
-
         // A glyph whose charstring fails to run is left out, here alone of
         // the show operators, as it always has been.
         let glyph = match font.encoded(ctx, byte) {
-            Some(name) => font
-                .glyph(ctx, name, Some(byte))
-                .unwrap_or(None)
-                .map(|g| (name, g)),
+            Some(name) => font.glyph(ctx, name).unwrap_or(None).map(|g| (name, g)),
             None => None,
         };
+        let (gx, gy) = match &glyph {
+            Some((_, glyph)) => glyph.place.origin(&font.glyph_space, (cur_x, cur_y)),
+            None => (cur_x, cur_y),
+        };
+
+        // Emit per-character Text element for PDF (exact device-space position)
+        let at = ctm.transform_point(gx, gy);
+        emit_text_element(ctx, vec![byte], font_entity_check, font_type, Some(at));
+
         if let Some((name, glyph)) = glyph {
             if !glyph.segments.is_empty() {
-                let user_path =
-                    transform_segments(&glyph.segments, &font.glyph_space, cur_x, cur_y);
+                let user_path = transform_segments(&glyph.segments, &font.glyph_space, gx, gy);
                 let device_path = ctm_transform_path(&user_path, &ctm);
                 push_glyph_element(ctx, device_path, paint_type, stroke_width_dev);
             }
             if ctx.text_capture.is_some() {
-                let width = font
-                    .glyph_space
-                    .transform_delta(glyph.width.0, glyph.width.1);
+                let width = glyph.place.advance(&font.glyph_space);
                 text_record::record_glyph(
                     ctx,
                     text_record::Glyph {
@@ -4901,13 +5066,13 @@ fn show_cid_run_displaced(
             get_paint_info(ctx, cidfont_entity, &combined_fm, &ctm);
 
         for (i, cid) in cids.iter().enumerate() {
-            // Emit per-character Text element with device-space position
-            let (dev_x, dev_y) = ctm.transform_point(cur_x, cur_y);
-            let cid_bytes = vec![(*cid >> 8) as u8, (*cid & 0xFF) as u8];
-            emit_text_element_with_fm(ctx, cid_bytes, text_font, 0, Some((dev_x, dev_y)), text_fm);
-
             let glyph = tt.glyph(ctx, cidfont_entity, *cid);
             let place = cid_metrics.place(ctx, *cid, (glyph.width_x, 0.0), &glyph.segments, upm)?;
+            // Emit per-character Text element with device-space position
+            let (tx, ty) = place.pdf_origin(&combined_fm, (cur_x, cur_y));
+            let cid_bytes = vec![(*cid >> 8) as u8, (*cid & 0xFF) as u8];
+            let at = ctm.transform_point(tx, ty);
+            emit_text_element_with_fm(ctx, cid_bytes, text_font, 0, Some(at), text_fm);
             if !glyph.segments.is_empty() {
                 // From origin 0 in vertical writing.
                 let (gx, gy) = place.origin(&combined_fm, (cur_x, cur_y));
@@ -4948,18 +5113,25 @@ fn show_cid_run_displaced(
             get_paint_info(ctx, cidfont_entity, &combined_fm, &ctm);
 
         for (i, cid) in cids.iter().enumerate() {
-            // Emit per-character Text element with device-space position
-            let (dev_x, dev_y) = ctm.transform_point(cur_x, cur_y);
-            let cid_bytes = vec![(*cid >> 8) as u8, (*cid & 0xFF) as u8];
-            emit_text_element_with_fm(ctx, cid_bytes, text_font, 0, Some((dev_x, dev_y)), text_fm);
-
             let glyph = match &source {
                 Some(source) => source.glyph(ctx, cidfont_entity, *cid).ok().flatten(),
                 None => None,
             };
-            if let Some(glyph) = glyph {
-                let width = (glyph.width_x, glyph.width_y);
-                let place = cid_metrics.place(ctx, *cid, width, &glyph.segments, 1.0)?;
+            let placed = match &glyph {
+                Some(glyph) => {
+                    let width = (glyph.width_x, glyph.width_y);
+                    Some(cid_metrics.place(ctx, *cid, width, &glyph.segments, 1.0)?)
+                }
+                None => None,
+            };
+            // Emit per-character Text element with device-space position
+            let (tx, ty) = placed.map_or((cur_x, cur_y), |place| {
+                place.pdf_origin(&combined_fm, (cur_x, cur_y))
+            });
+            let cid_bytes = vec![(*cid >> 8) as u8, (*cid & 0xFF) as u8];
+            let at = ctm.transform_point(tx, ty);
+            emit_text_element_with_fm(ctx, cid_bytes, text_font, 0, Some(at), text_fm);
+            if let (Some(glyph), Some(place)) = (glyph, placed) {
                 if !glyph.segments.is_empty() {
                     // From origin 0 in vertical writing.
                     let (gx, gy) = place.origin(&combined_fm, (cur_x, cur_y));

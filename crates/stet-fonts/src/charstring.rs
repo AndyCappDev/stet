@@ -592,6 +592,7 @@ impl<'a> CharstringInterp<'a> {
                 if let Some(bchar_data) = bchar_data {
                     let saved_width_x = self.width_x;
                     let saved_width_y = self.width_y;
+                    let saved_lsb = (self.lsb_x, self.lsb_y);
                     let saved_x = self.x;
                     let saved_y = self.y;
 
@@ -624,9 +625,10 @@ impl<'a> CharstringInterp<'a> {
                         self.seac_accent_offset = None;
                     }
 
-                    // Restore original width (from the composite's hsbw/sbw)
+                    // Restore original metrics (from the composite's hsbw/sbw)
                     self.width_x = saved_width_x;
                     self.width_y = saved_width_y;
+                    (self.lsb_x, self.lsb_y) = saved_lsb;
                     self.x = saved_x;
                     self.y = saved_y;
                 }

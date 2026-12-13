@@ -394,7 +394,7 @@ pub struct Context {
     /// first descendant.
     pub cid_text_fonts: rustc_hash::FxHashMap<(EntityId, usize), PsObject>,
     /// The metrics show operators gave CIDFont glyphs through the font's
-    /// `Metrics2` or `CDevProc` (PLRM 5.9.2), by CIDFont and CID. An output
+    /// `Metrics`, `Metrics2` or `CDevProc` (PLRM 5.9.2), by CIDFont and CID. An output
     /// device that writes the font rather than its outlines — PDF output —
     /// needs them, since only the interpreter can run a `CDevProc`; it reads
     /// them from [`Self::font_snapshots`], which copies them with the font.

@@ -1976,8 +1976,8 @@ pub(crate) fn w2_array(
 }
 
 /// `cid`'s width as the interpreter shows it, in thousandths of text space,
-/// when the CIDFont's `Metrics2` or `CDevProc` set its metrics: a
-/// `CDevProc` may change the width. `glyph_to_text` is as for [`w2_array`].
+/// when the CIDFont's `Metrics`, `Metrics2` or `CDevProc` set its metrics:
+/// the first and last may change the width. `glyph_to_text` is as for [`w2_array`].
 pub(crate) fn shown_width(
     fonts: &FontData,
     cidfont: &Arc<FrozenDict>,

@@ -249,7 +249,7 @@ pub struct FontSnapshots {
     /// Each font dictionary's latest copy, which the next copy of it shares
     /// unchanged parts with.
     last: FxHashMap<EntityId, Arc<FrozenDict>>,
-    /// CIDFont glyph metrics from `Metrics2` / `CDevProc`
+    /// CIDFont glyph metrics from `Metrics` / `Metrics2` / `CDevProc`
     /// ([`Context::cid_glyph_metrics`]), by copied CIDFont and CID.
     cid_metrics: FxHashMap<(ByPtr, u32), CidGlyphMetrics>,
 }
@@ -349,7 +349,7 @@ impl ResolvedFonts {
     }
 
     /// The metrics a show gave `cid` of `cidfont` — a CIDFont reached from
-    /// one of these fonts — through its `Metrics2` or `CDevProc`.
+    /// one of these fonts — through its `Metrics`, `Metrics2` or `CDevProc`.
     pub fn cid_metrics(&self, cidfont: &Arc<FrozenDict>, cid: u32) -> Option<CidGlyphMetrics> {
         self.cid_metrics
             .get(&(ByPtr(cidfont.clone()), cid))
