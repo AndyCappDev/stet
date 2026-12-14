@@ -25,6 +25,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   PDF reader sets it; the PostScript interpreter, which does not carry
   overprint on images, leaves it false. Code that builds `ImageParams`
   field by field needs the new field.
+- **`DisplayList::retain_mut`** changes or removes a list's elements in
+  place, as `Vec::retain_mut` does.
+
+### Changed
+
+- **PDF output takes far less memory.** The pages of a document are kept
+  until the job ends, and their images were kept uncompressed, twice: a
+  16-page document of large scans took 10.8 GB and now takes 1.2 GB. The
+  images are now compressed as each page is done, and the outlines of
+  glyphs, which the PDF has as text, are not kept. The files written are
+  the same.
 
 ### Fixed
 

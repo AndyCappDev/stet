@@ -11,6 +11,7 @@ use crate::font_data::FontData;
 use crate::font_tracker::FontId;
 use crate::font_tracker::FontTracker;
 use crate::image_ops::{self, ImageXObject};
+use crate::page_store::{PageImages, StoredPage};
 use crate::pdf_objects::PdfObj;
 use crate::text_ops;
 use stet_fonts::geometry::{Matrix, PsPath};
@@ -338,6 +339,8 @@ fn color_to_pdf_with_channels(c: &DeviceColor, painted_channels: u8) -> PdfColor
 /// state.
 struct Builder<'tracker> {
     buf: Vec<u8>,
+    /// The samples of the images the list names.
+    page_images: &'tracker PageImages,
     images: Vec<ImageXObject>,
     shading_refs: Vec<ShadingRef>,
     clip_depth: u32,
@@ -436,12 +439,14 @@ impl<'tracker> Builder<'tracker> {
 
     fn new(
         font_tracker: &'tracker mut FontTracker,
+        page_images: &'tracker PageImages,
         (page_w, page_h): (f64, f64),
         has_text_elements: bool,
         in_tile: bool,
     ) -> Self {
         Self {
             buf: Vec::with_capacity(if in_tile { 1024 } else { 4096 }),
+            page_images,
             images: Vec::new(),
             shading_refs: Vec::new(),
             clip_depth: 0,
@@ -788,14 +793,11 @@ impl<'tracker> Builder<'tracker> {
                 sample_data,
                 params,
             } => {
-                // An image kept as JPEG data has no samples: decode it. One
-                // that doesn't decode to its size is left out, as the `image`
-                // operator would have stopped on it.
-                let Some(sample_data) = params.samples(sample_data) else {
+                let Some(samples) = self.page_images.get(sample_data) else {
                     return;
                 };
                 let img_idx = self.images.len();
-                let xobj = image_ops::convert_image(&sample_data, params);
+                let xobj = image_ops::image_xobject(samples, params);
                 let m = compute_image_matrix(params);
                 let pre_q_gs = self.gs.clone();
                 self.buf.extend(b"q ");
@@ -1025,6 +1027,7 @@ impl<'tracker> Builder<'tracker> {
                     &mut self.pattern_cs_set,
                     self.in_form,
                     self.font_tracker,
+                    self.page_images,
                 );
             }
             DisplayElement::Text { .. } => unreachable!(), // handled in prelude
@@ -1364,7 +1367,8 @@ fn visit_text<'a>(list: &'a DisplayList, tiles: bool, f: &mut dyn FnMut(&'a Text
 ///
 /// The PostScript side emits each glyph as a `Text` and a glyph-path
 /// `Fill`; the PDF reader emits only the `Fill`. So a stream with `Text`
-/// anywhere skips its glyph fills, and one without draws them as paths.
+/// anywhere skips its glyph fills ([`has_text`]), and one without draws them
+/// as paths.
 fn stream_fonts(list: &DisplayList, font_tracker: &FontTracker) -> (bool, HashSet<String>) {
     let mut has_text = false;
     let mut names = HashSet::new();
@@ -1375,6 +1379,14 @@ fn stream_fonts(list: &DisplayList, font_tracker: &FontTracker) -> (bool, HashSe
         names.extend(name.map(str::to_string));
     });
     (has_text, names)
+}
+
+/// Whether the content stream of `list` has any text: whether
+/// [`stream_fonts`] finds fonts for it.
+pub fn has_text(list: &DisplayList) -> bool {
+    let mut has_text = false;
+    visit_text(list, false, &mut |_| has_text = true);
+    has_text
 }
 
 /// Register the fonts of a page's text with the document's `FontTracker` —
@@ -1401,7 +1413,7 @@ pub fn measure_widths(font_tracker: &mut FontTracker, fonts: &FontData) {
     }
 }
 
-/// Generate PDF content stream bytes from a display list.
+/// Generate PDF content stream bytes from a page's display list.
 ///
 /// Uses a shared document-level `FontTracker` to register fonts across pages,
 /// and batches consecutive same-font text elements into single BT/ET blocks,
@@ -1411,19 +1423,26 @@ pub fn measure_widths(font_tracker: &mut FontTracker, fonts: &FontData) {
 /// `device` is the device space the list is drawn in, in device units at
 /// `dpi`; `page` the page in points, its MediaBox.
 pub fn build_content_stream(
-    list: &DisplayList,
+    stored: &StoredPage,
     device: (f64, f64),
     page: (f64, f64),
     dpi: f64,
     font_tracker: &mut FontTracker,
     emit_page_box_clip: bool,
 ) -> ContentStreamResult {
+    let list = stored.list();
     let scale = 72.0 / dpi;
     let page_h_pts = device.1 * scale;
 
     let (has_text_elements, page_font_names) = stream_fonts(list, font_tracker);
 
-    let mut builder = Builder::new(font_tracker, device, has_text_elements, false);
+    let mut builder = Builder::new(
+        font_tracker,
+        stored.images(),
+        device,
+        has_text_elements,
+        false,
+    );
     builder.page_font_names = page_font_names;
 
     // Clip to the page, in PDF space. The rasterizer implicitly clips to the
@@ -1479,12 +1498,19 @@ pub fn build_content_stream(
 /// is used with.
 pub fn build_tile_content_stream(
     list: &DisplayList,
+    page_images: &PageImages,
     font_tracker: &mut FontTracker,
     uncolored: bool,
 ) -> ContentStreamResult {
     let (has_text_elements, page_font_names) = stream_fonts(list, font_tracker);
 
-    let mut builder = Builder::new(font_tracker, (0.0, 0.0), has_text_elements, true);
+    let mut builder = Builder::new(
+        font_tracker,
+        page_images,
+        (0.0, 0.0),
+        has_text_elements,
+        true,
+    );
     builder.gs.uncolored = uncolored;
     builder.page_font_names = page_font_names;
 
@@ -2236,6 +2262,7 @@ fn emit_pattern_fill(
     pattern_cs_set: &mut HashSet<String>,
     in_form: bool,
     font_tracker: &mut FontTracker,
+    page_images: &PageImages,
 ) {
     // Dedup by pattern_id — each makepattern call gets a unique ID, so
     // same-pattern reuses share one Pattern XObject — within one space: a
@@ -2248,7 +2275,12 @@ fn emit_pattern_fill(
     } else {
         let idx = pattern_refs.len();
         pattern_refs.push(PatternRef {
-            tile: build_tile_content_stream(&params.tile, font_tracker, params.paint_type == 2),
+            tile: build_tile_content_stream(
+                &params.tile,
+                page_images,
+                font_tracker,
+                params.paint_type == 2,
+            ),
             pattern_matrix: params.pattern_matrix,
             bbox: params.bbox,
             xstep: params.xstep,

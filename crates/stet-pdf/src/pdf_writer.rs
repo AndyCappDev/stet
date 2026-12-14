@@ -11,6 +11,35 @@ use flate2::write::ZlibEncoder;
 
 use crate::pdf_objects::PdfObj;
 
+/// A stream's data as the file holds it: compressed, where that makes it
+/// smaller.
+pub struct StreamData {
+    bytes: Vec<u8>,
+    deflated: bool,
+}
+
+impl StreamData {
+    /// `data`, compressed if `compress` and it helps.
+    pub fn new(data: &[u8], compress: bool) -> Self {
+        if compress {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(data).unwrap();
+            let mut bytes = enc.finish().unwrap();
+            if bytes.len() < data.len() {
+                bytes.shrink_to_fit();
+                return Self {
+                    bytes,
+                    deflated: true,
+                };
+            }
+        }
+        Self {
+            bytes: data.to_vec(),
+            deflated: false,
+        }
+    }
+}
+
 /// Manages PDF indirect objects and writes complete PDF files.
 pub struct PdfWriter {
     /// Serialized bytes for each object, indexed by object number.
@@ -79,37 +108,45 @@ impl PdfWriter {
         n
     }
 
+    /// Add a stream object whose data is ready to write.
+    pub fn add_stream_data(
+        &mut self,
+        dict_entries: Vec<(Vec<u8>, PdfObj)>,
+        data: &StreamData,
+    ) -> u32 {
+        let n = self.alloc_obj();
+        self.set_stream_data(n, dict_entries, data);
+        n
+    }
+
     /// Set the content of a previously allocated stream object.
     pub fn set_stream(
         &mut self,
         num: u32,
-        mut dict_entries: Vec<(Vec<u8>, PdfObj)>,
+        dict_entries: Vec<(Vec<u8>, PdfObj)>,
         data: &[u8],
         compress: bool,
     ) {
-        let (final_data, filter) = if compress {
-            let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
-            enc.write_all(data).unwrap();
-            let compressed = enc.finish().unwrap();
-            if compressed.len() < data.len() {
-                (compressed, true)
-            } else {
-                (data.to_vec(), false)
-            }
-        } else {
-            (data.to_vec(), false)
-        };
+        self.set_stream_data(num, dict_entries, &StreamData::new(data, compress));
+    }
 
-        dict_entries.push((b"Length".to_vec(), PdfObj::Int(final_data.len() as i64)));
-        if filter {
+    fn set_stream_data(
+        &mut self,
+        num: u32,
+        mut dict_entries: Vec<(Vec<u8>, PdfObj)>,
+        data: &StreamData,
+    ) {
+        dict_entries.push((b"Length".to_vec(), PdfObj::Int(data.bytes.len() as i64)));
+        if data.deflated {
             dict_entries.push((b"Filter".to_vec(), PdfObj::name("FlateDecode")));
         }
 
         let mut buf = Vec::new();
         let dict = PdfObj::Dict(dict_entries);
         dict.write_to(&mut buf);
+        buf.reserve_exact(data.bytes.len() + 32);
         buf.extend(b"\nstream\n");
-        buf.extend(&final_data);
+        buf.extend(&data.bytes);
         buf.extend(b"\nendstream");
 
         while self.objects.len() <= num as usize {

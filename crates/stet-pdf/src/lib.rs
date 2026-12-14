@@ -37,6 +37,7 @@ mod image_ops;
 mod metadata;
 mod names;
 mod outline;
+mod page_store;
 mod pdf_device;
 mod pdf_objects;
 mod pdf_writer;

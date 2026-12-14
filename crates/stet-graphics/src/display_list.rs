@@ -386,6 +386,13 @@ impl DisplayList {
         }
     }
 
+    /// Pass each element to `keep`, which may change it, and remove those it
+    /// returns false for. The list is edited in place, so a long one is never
+    /// held twice.
+    pub fn retain_mut(&mut self, keep: impl FnMut(&mut DisplayElement) -> bool) {
+        self.elements.retain_mut(keep);
+    }
+
     /// Consume the display list and return the elements.
     pub fn into_elements(self) -> Vec<DisplayElement> {
         self.elements

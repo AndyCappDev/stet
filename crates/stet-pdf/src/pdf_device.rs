@@ -17,6 +17,7 @@ use crate::font_data::FontData;
 use crate::font_embedder;
 use crate::font_tracker::FontTracker;
 use crate::image_ops::ImageXObject;
+use crate::page_store::StoredPage;
 use crate::pdf_objects::PdfObj;
 use crate::pdf_writer::PdfWriter;
 use crate::shading_ops;
@@ -24,7 +25,7 @@ use crate::shading_ops;
 /// A single page's data. Display list is stored and content stream generated
 /// at finalize time when Context is available for font width extraction.
 struct PageData {
-    display_list: DisplayList,
+    content: StoredPage,
     /// The page — the MediaBox — in points.
     width_pts: f64,
     height_pts: f64,
@@ -337,7 +338,7 @@ impl PdfDevice {
         // cover every code the document uses before any page kerns with
         // them, and every font a stream names is embedded.
         for page in &self.pages {
-            content_stream::track_fonts(&page.display_list, &mut font_tracker, fonts);
+            content_stream::track_fonts(page.content.list(), &mut font_tracker, fonts);
         }
         font_tracker.assign(fonts);
         if let Some(f) = fonts {
@@ -348,7 +349,7 @@ impl PdfDevice {
         let mut page_results: Vec<(ContentStreamResult, &PageData)> = Vec::new();
         for page in &self.pages {
             let result = content_stream::build_content_stream(
-                &page.display_list,
+                &page.content,
                 (page.device_w, page.device_h),
                 (page.width_pts, page.height_pts),
                 page.dpi,
@@ -1037,7 +1038,7 @@ impl PdfDevice {
         // semantics break (50% K painted on a green spot/CMYK cell no
         // longer knocks out the cell — visible as residual green or
         // green-X-shaped strokes leaking past the K paint).
-        let page_cs: Option<&str> = match page.display_list.page_group_color_space() {
+        let page_cs: Option<&str> = match page.content.list().page_group_color_space() {
             stet_graphics::display_list::GroupColorSpace::DeviceGray => Some("DeviceGray"),
             stet_graphics::display_list::GroupColorSpace::DeviceRGB => Some("DeviceRGB"),
             stet_graphics::display_list::GroupColorSpace::DeviceCMYK => Some("DeviceCMYK"),
@@ -1184,8 +1185,8 @@ impl PdfDevice {
     /// Build a PDF image XObject from prepared image data. Returns the object number.
     fn build_image_xobject(&self, writer: &mut PdfWriter, img: &ImageXObject) -> u32 {
         // Build SMask if present
-        let smask_ref = img.smask_data.as_ref().map(|smask_data| {
-            writer.add_stream(
+        let smask_ref = img.stored.smask.as_ref().map(|smask| {
+            writer.add_stream_data(
                 vec![
                     (b"Type".to_vec(), PdfObj::name("XObject")),
                     (b"Subtype".to_vec(), PdfObj::name("Image")),
@@ -1195,8 +1196,7 @@ impl PdfDevice {
                     (b"BitsPerComponent".to_vec(), PdfObj::Int(8)),
                     (b"Interpolate".to_vec(), PdfObj::Bool(false)),
                 ],
-                smask_data,
-                true,
+                smask,
             )
         });
 
@@ -1256,7 +1256,7 @@ impl PdfDevice {
             entries.push((b"Mask".to_vec(), PdfObj::Array(mask_ints)));
         }
 
-        writer.add_stream(entries, &img.sample_data, true)
+        writer.add_stream_data(entries, &img.stored.samples)
     }
 }
 
@@ -1604,7 +1604,7 @@ impl OutputDevice for PdfDevice {
         }
 
         self.pages.push(PageData {
-            display_list: list,
+            content: StoredPage::new(list),
             width_pts: self.page_size_pts.0,
             height_pts: self.page_size_pts.1,
             device_w: self.device_size.0,
