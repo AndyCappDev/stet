@@ -169,6 +169,11 @@ pub enum FilterKind {
         quality: u8,
         color_transform: bool,
     },
+    /// A decode filter that has decoded all its data. What it decoded with is
+    /// released here, because the file itself often stays open until a
+    /// `restore`: `image` reads just the bytes it needs, and never meets the
+    /// end of the file that would close it.
+    Finished,
 }
 
 /// Decoded-data buffer state for a filter file.
@@ -186,6 +191,27 @@ pub struct FilterState {
     /// for a string or procedure data source, which nothing else can reach.
     /// Closing the filter closes it too.
     pub owns_source: bool,
+    /// How many bytes the reader needs, when it said so (see
+    /// [`FileStore::expect_read`]); 0 otherwise.
+    expected: usize,
+    /// The JPEG of a `DCTDecode` filter that has decoded only the bytes
+    /// expected, and their number: the rest are decoded if asked for.
+    partly_decoded: Option<(Vec<u8>, usize)>,
+}
+
+impl FilterState {
+    /// The next decoded byte, if the buffer holds one. Taking the last one
+    /// of the filter's data releases the buffer.
+    fn next_decoded(&mut self) -> Option<u8> {
+        let b = *self.output_buf.get(self.output_pos)?;
+        self.output_pos += 1;
+        self.bytes_read += 1;
+        if self.eof && self.output_pos == self.output_buf.len() {
+            self.output_buf = Vec::new();
+            self.output_pos = 0;
+        }
+        Some(b)
+    }
 }
 
 /// The underlying handle for a file.
@@ -579,6 +605,8 @@ impl FileStore {
                 eof: false,
                 bytes_read: 0,
                 owns_source: false,
+                expected: 0,
+                partly_decoded: None,
             })),
             name: "%filter".to_string(),
             mode: "r".to_string(),
@@ -610,6 +638,8 @@ impl FileStore {
                 eof: false,
                 bytes_read: 0,
                 owns_source: false,
+                expected: 0,
+                partly_decoded: None,
             })),
             name: "%filter".to_string(),
             mode: "r".to_string(),
@@ -636,6 +666,8 @@ impl FileStore {
                 eof: false,
                 bytes_read: 0,
                 owns_source: false,
+                expected: 0,
+                partly_decoded: None,
             })),
             name: "%filter".to_string(),
             mode: "w".to_string(),
@@ -928,6 +960,15 @@ impl FileStore {
         }
     }
 
+    /// Say that `entity` is about to be read for `bytes` bytes, so that a
+    /// `DCTDecode` filter need not decode a JPEG far beyond them. It changes
+    /// nothing in what the file gives, however much is read.
+    pub fn expect_read(&mut self, entity: EntityId, bytes: usize) {
+        if let FileHandle::Filter(state) = &mut self.files[entity.raw_index()].handle {
+            state.expected = bytes;
+        }
+    }
+
     /// Read one byte from a file. Returns None on EOF.
     pub fn read_byte(&mut self, entity: EntityId) -> io::Result<Option<u8>> {
         let entry = &mut self.files[entity.raw_index()];
@@ -988,10 +1029,7 @@ impl FileStore {
         }
 
         // 2. Return from output_buf if data available
-        if state.output_pos < state.output_buf.len() {
-            let b = state.output_buf[state.output_pos];
-            state.output_pos += 1;
-            state.bytes_read += 1;
+        if let Some(b) = state.next_decoded() {
             self.files[entity.raw_index()].handle = FileHandle::Filter(state);
             return Ok(Some(b));
         }
@@ -1004,18 +1042,9 @@ impl FileStore {
 
         // 4. Refill from source
         self.refill_filter(&mut state)?;
-
-        let result = if state.output_pos < state.output_buf.len() {
-            let b = state.output_buf[state.output_pos];
-            state.output_pos += 1;
-            state.bytes_read += 1;
-            Ok(Some(b))
-        } else {
-            Ok(None)
-        };
-
+        let b = state.next_decoded();
         self.files[entity.raw_index()].handle = FileHandle::Filter(state);
-        result
+        Ok(b)
     }
 
     /// Read into a buffer. Returns number of bytes actually read.
@@ -1875,9 +1904,7 @@ impl FileStore {
             .get_mut(entity.raw_index())
             .map(|e| &mut e.handle)
         {
-            if let FilterKind::DCTDecode { decoded, .. } = &mut state.kind {
-                *decoded = true;
-            }
+            state.kind = FilterKind::Finished;
             state.eof = true;
         }
         Some(Ok((data, color_transform)))
@@ -1943,27 +1970,38 @@ impl FileStore {
             FilterKind::DCTDecode { decoded, .. } => {
                 if !*decoded {
                     // Lazy decode: read the JPEG from the source, then decode
-                    let source = state.source;
-                    let mut jpeg_data = self.read_jpeg(source)?;
-                    // A JPEG stream inside PostScript or PDF routinely arrives
-                    // without its end-of-image marker — the writer stops at the
-                    // stream's length and leaves the two bytes off. Supplying
-                    // one lets the decoder finish instead of running off the
-                    // end of the entropy data, which is what every production
-                    // decoder does and what a bare `decode()` will not.
-                    if !jpeg_data.ends_with(&[0xFF, 0xD9]) {
-                        jpeg_data.extend_from_slice(&[0xFF, 0xD9]);
+                    let (jpeg_data, read) = match state.partly_decoded.take() {
+                        Some(partly) => partly,
+                        None => {
+                            let mut jpeg_data = self.read_jpeg(state.source)?;
+                            // A JPEG stream inside PostScript or PDF routinely
+                            // arrives without its end-of-image marker — the
+                            // writer stops at the stream's length and leaves
+                            // the two bytes off. Supplying one lets the
+                            // decoder finish instead of running off the end of
+                            // the entropy data, which is what every production
+                            // decoder does and what a bare `decode()` will not.
+                            if !jpeg_data.ends_with(&[0xFF, 0xD9]) {
+                                jpeg_data.extend_from_slice(&[0xFF, 0xD9]);
+                            }
+                            (jpeg_data, 0)
+                        }
+                    };
+                    if read == 0
+                        && let Some(start) =
+                            stet_graphics::jpeg::decode_start(&jpeg_data, state.expected)
+                    {
+                        state.partly_decoded = Some((jpeg_data, start.len()));
+                        state.output_buf = start;
+                        return Ok(());
                     }
                     // The PDF reader's decoder, so a JPEG gives the samples
                     // it gives there: a CMYK one as stored, not inverted.
-                    let pixels = stet_graphics::jpeg::decode(&jpeg_data)
+                    state.output_buf = stet_graphics::jpeg::decode(&jpeg_data)
                         .map_err(|e| io::Error::other(format!("JPEG decode error: {e}")))?;
-                    state.output_buf = pixels;
-                    state.output_pos = 0;
-                    *decoded = true;
-                } else {
-                    state.eof = true;
+                    state.output_pos = read;
                 }
+                state.eof = true;
             }
             FilterKind::JBIG2Decode { decoded, .. } => {
                 if !*decoded {
@@ -1981,13 +2019,8 @@ impl FileStore {
                     let packed = decode_jbig2_packed(&raw, globals.as_deref())
                         .map_err(|e| io::Error::other(format!("JBIG2 decode error: {e}")))?;
                     state.output_buf = packed;
-                    state.output_pos = 0;
-                    if let FilterKind::JBIG2Decode { decoded, .. } = &mut state.kind {
-                        *decoded = true;
-                    }
-                } else {
-                    state.eof = true;
                 }
+                state.eof = true;
             }
             FilterKind::JPXDecode { decoded } => {
                 if !*decoded {
@@ -2004,11 +2037,8 @@ impl FileStore {
                         .map_err(|e| io::Error::other(format!("JPXDecode error: {e}")))?
                         .data_u8();
                     state.output_buf = pixels;
-                    state.output_pos = 0;
-                    *decoded = true;
-                } else {
-                    state.eof = true;
                 }
+                state.eof = true;
             }
             FilterKind::CCITTFaxDecode {
                 decoded,
@@ -2029,12 +2059,9 @@ impl FileStore {
                         encoded_byte_align: *encoded_byte_align,
                         black_is1: *black_is1,
                     };
-                    *decoded = true;
                     state.output_buf = self.read_ccitt(state.source, &params)?;
-                    state.output_pos = 0;
-                } else {
-                    state.eof = true;
                 }
+                state.eof = true;
             }
             FilterKind::SubFileDecode { .. } => {
                 let source = state.source;
@@ -2057,6 +2084,12 @@ impl FileStore {
             // Encode filters are write-only, never refilled via read path
             _ => {
                 state.eof = true;
+            }
+        }
+        if state.eof {
+            state.kind = FilterKind::Finished;
+            if state.output_pos >= state.output_buf.len() {
+                state.output_buf = Vec::new();
             }
         }
         Ok(())
@@ -4051,6 +4084,87 @@ mod tests {
     }
 
     // --- JBIG2Decode / JPXDecode tests ---
+
+    /// The image operator reads the bytes it needs and no more, so a filter
+    /// it has emptied stays open, until a `restore` as a rule. Each kept its
+    /// decoder and last buffer: 43 KB for each small `FlateDecode` image of a
+    /// page, and every sample of a `DCTDecode` one.
+    #[test]
+    fn test_filter_read_to_its_last_byte_holds_nothing() {
+        let data = b"the quick brown fox";
+        let mut flate = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        flate.write_all(data).unwrap();
+        let flate = flate.finish().unwrap();
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 90)
+            .encode(&[128; 16 * 16], 16, 16, jpeg_encoder::ColorType::Luma)
+            .unwrap();
+        for (source, kind, len) in [
+            (flate, FilterKind::flate_decode(1, 1, 1, 8), data.len()),
+            (jpeg, FilterKind::dct_decode(None), 16 * 16),
+        ] {
+            let mut store = FileStore::new();
+            let source = store.create_string_source(source);
+            let filter = store.create_filter(source, kind);
+            let mut buf = vec![0; len];
+            assert_eq!(store.read_into(filter, &mut buf).unwrap(), len);
+
+            let FileHandle::Filter(state) = &store.files[filter.raw_index()].handle else {
+                panic!("the filter is still open");
+            };
+            assert!(matches!(state.kind, FilterKind::Finished));
+            assert_eq!(state.output_buf.capacity(), 0);
+
+            // It still answers as an open file at its end does.
+            assert_eq!(store.position(filter).unwrap(), len as u64);
+            store.putback_bytes(filter, b"x");
+            assert_eq!(store.read_byte(filter).unwrap(), Some(b'x'));
+            assert_eq!(store.read_byte(filter).unwrap(), None);
+            assert!(store.is_open(filter));
+        }
+    }
+
+    /// A reader that says how much it needs gets the bytes a whole decode
+    /// gives, and the rest after them if it reads on. Some encoders put 60000
+    /// rows in the header of a JPEG that has fewer, and a page of one took
+    /// 2.7 GB to decode.
+    #[test]
+    fn test_dct_decode_of_the_rows_expected() {
+        let (width, rows) = (48u16, 400u16);
+        // Colour that changes from pixel to pixel, its chroma stored at half
+        // the resolution, so that a row's depends on the next row's.
+        let pixels: Vec<u8> = (0..u32::from(width) * u32::from(rows) * 3)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let mut jpeg = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 90);
+        encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_2);
+        encoder
+            .encode(&pixels, width, rows, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        let mut placeholder = jpeg.clone();
+        stet_graphics::jpeg::patch_jpeg_sof_height(&mut placeholder, 60000);
+
+        for (jpeg, rows_read) in [(jpeg, 100), (placeholder, usize::from(rows))] {
+            let whole = stet_graphics::jpeg::decode(&jpeg).unwrap();
+            let mut store = FileStore::new();
+            let source = store.create_string_source(jpeg);
+            let filter = store.create_filter(source, FilterKind::dct_decode(None));
+            let mut start = vec![0; rows_read * usize::from(width) * 3];
+            store.expect_read(filter, start.len());
+            assert_eq!(store.read_into(filter, &mut start).unwrap(), start.len());
+            assert!(whole.starts_with(&start));
+
+            let FileHandle::Filter(state) = &store.files[filter.raw_index()].handle else {
+                panic!("the filter is still open");
+            };
+            assert!(state.partly_decoded.is_some(), "it decoded the whole JPEG");
+
+            let rest = store.read_all(filter).unwrap();
+            assert!(whole[start.len()..] == rest, "the rest of the JPEG");
+            assert_eq!(store.position(filter).unwrap(), whole.len() as u64);
+        }
+    }
 
     #[test]
     fn test_jbig2_decode_constructor() {

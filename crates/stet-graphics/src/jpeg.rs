@@ -34,8 +34,6 @@ impl std::error::Error for JpegError {}
 /// YCCK markers, and recovers 2-component JPEGs, ones whose height comes in a
 /// DNL marker, and truncated ones.
 pub fn decode(data: &[u8]) -> Result<Vec<u8>, JpegError> {
-    use jpeg_decoder::Decoder;
-
     // wasm32: prefer zune-jpeg over jpeg-decoder as the primary decoder.
     // jpeg-decoder's wasm SIMD IDCT path traps (raw `unreachable`, bypasses
     // std::panic::set_hook) on JPEGs whose bitstream ends early — the native
@@ -51,7 +49,97 @@ pub fn decode(data: &[u8]) -> Result<Vec<u8>, JpegError> {
         return Ok(pixels);
     }
 
-    let mut decoder = Decoder::new(data);
+    let error = match decode_whole(data) {
+        Ok(pixels) => return Ok(pixels),
+        Err(e) => JpegError(e.to_string()),
+    };
+    // jpeg_decoder doesn't support 2-component JPEGs (DeviceN spot color
+    // images). Fall back to zune-jpeg which handles arbitrary component
+    // counts.
+    if let Some(pixels) = decode_dct_zune(data) {
+        return Ok(pixels);
+    }
+    // Some JPEGs use DNL (Define Number of Lines) markers to specify the
+    // height after encoding. Patch the SOF header with the DNL height and
+    // retry.
+    if let Some(patched) = patch_jpeg_dnl_height(data) {
+        return decode(&patched);
+    }
+    // Truncated JPEGs: try tolerant decode that returns partial data.
+    if let Some(pixels) = decode_dct_tolerant(data) {
+        return Ok(pixels);
+    }
+    // Last resort: append EOI marker to truncated JPEG and retry.
+    // jpeg-decoder may succeed when the stream is terminated properly.
+    let mut padded = data.to_vec();
+    // Strip any partial marker at end, then add EOI
+    if padded.last() == Some(&0xFF) {
+        padded.pop();
+    }
+    padded.extend_from_slice(&[0xFF, 0xD9]);
+    decode_whole(&padded).map_err(|_| error)
+}
+
+/// The first `bytes` bytes [`decode`] would give, decoding little more than
+/// them, or `None` where this does not apply and [`decode`] should be used.
+///
+/// An encoder that writes a JPEG as its rows come does not know how many
+/// there will be, and some put 60000 in the header. The image it is for has
+/// the true height, and decoding the rest can take ten times the memory the
+/// image needs. So this applies to a JPEG with more than twice the rows
+/// wanted, whose components share one scan: in any other, how the data is
+/// read depends on the height.
+pub fn decode_start(data: &[u8], bytes: usize) -> Option<Vec<u8>> {
+    let (width, height, components) = single_scan_size(data)?;
+    let row = width * components;
+    if bytes == 0 || row == 0 {
+        return None;
+    }
+    let rows = bytes.div_ceil(row);
+    // At most 32 rows are coded together. Those after the last one wanted
+    // are decoded too, as its chroma may be interpolated with theirs.
+    let rows = rows.next_multiple_of(32) + 32;
+    if height <= rows * 2 {
+        return None;
+    }
+    let mut patched = data.to_vec();
+    patch_jpeg_sof_height(&mut patched, u16::try_from(rows).ok()?);
+    #[cfg(target_arch = "wasm32")]
+    let pixels = decode_dct_via_zune(&patched)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let pixels = decode_whole(&patched).ok()?;
+    // Copied, to release the rows that are not wanted.
+    (pixels.len() == rows * row).then(|| pixels[..bytes].to_vec())
+}
+
+/// Width, height and component count of a baseline or extended sequential
+/// JPEG whose first scan has all its components.
+fn single_scan_size(data: &[u8]) -> Option<(usize, usize, usize)> {
+    let mut size = None;
+    let mut pos = 2;
+    loop {
+        let &[0xFF, marker, hi, lo] = data.get(pos..pos + 4)? else {
+            return None;
+        };
+        let segment = data.get(pos + 4..pos + 2 + usize::from(u16::from_be_bytes([hi, lo])))?;
+        match marker {
+            0xC0 | 0xC1 => {
+                let &[_, h1, h0, w1, w0, n, ..] = segment else {
+                    return None;
+                };
+                let of = |hi, lo| usize::from(u16::from_be_bytes([hi, lo]));
+                size = Some((of(w1, w0), of(h1, h0), usize::from(n)));
+            }
+            0xDA => return size.filter(|size| segment.first().map(|&n| n.into()) == Some(size.2)),
+            _ => {}
+        }
+        pos += 4 + segment.len();
+    }
+}
+
+/// [`decode`] for a JPEG `jpeg_decoder` reads to its end.
+fn decode_whole(data: &[u8]) -> Result<Vec<u8>, jpeg_decoder::Error> {
+    let mut decoder = jpeg_decoder::Decoder::new(data);
 
     // Work around jpeg_decoder bug: it checks component IDs (1,2,3) → YCbCr
     // before checking Adobe APP14 ColorTransform. When ColorTransform=0 (raw
@@ -63,58 +151,7 @@ pub fn decode(data: &[u8]) -> Result<Vec<u8>, JpegError> {
     } else if needs_ycck_override(data) {
         decoder.set_color_transform(jpeg_decoder::ColorTransform::YCCK);
     }
-
-    let pixels = match decoder.decode() {
-        Ok(p) => p,
-        Err(e) => {
-            // jpeg_decoder doesn't support 2-component JPEGs (DeviceN spot
-            // color images). Fall back to zune-jpeg which handles arbitrary
-            // component counts.
-            if let Some(pixels) = decode_dct_zune(data) {
-                return Ok(pixels);
-            }
-            // Some JPEGs use DNL (Define Number of Lines) markers to specify
-            // the height after encoding. Patch the SOF header with the DNL
-            // height and retry.
-            if let Some(patched) = patch_jpeg_dnl_height(data) {
-                return decode(&patched);
-            }
-            // Truncated JPEGs: try tolerant decode that returns partial data.
-            if let Some(pixels) = decode_dct_tolerant(data) {
-                return Ok(pixels);
-            }
-            // Last resort: append EOI marker to truncated JPEG and retry.
-            // jpeg-decoder may succeed when the stream is terminated properly.
-            {
-                let mut padded = data.to_vec();
-                // Strip any partial marker at end, then add EOI
-                if padded.last() == Some(&0xFF) {
-                    padded.pop();
-                }
-                padded.extend_from_slice(&[0xFF, 0xD9]);
-                let mut retry_dec = Decoder::new(&padded[..]);
-                if has_adobe_rgb_marker(&padded) || is_raw_rgb_jpeg(&padded) {
-                    retry_dec.set_color_transform(jpeg_decoder::ColorTransform::RGB);
-                } else if needs_ycck_override(&padded) {
-                    retry_dec.set_color_transform(jpeg_decoder::ColorTransform::YCCK);
-                }
-                if let Ok(pixels) = retry_dec.decode() {
-                    // Apply same CMYK inversion as the normal path
-                    if let Some(info) = retry_dec.info()
-                        && info.pixel_format == jpeg_decoder::PixelFormat::CMYK32
-                    {
-                        let mut result = pixels;
-                        for b in result.iter_mut() {
-                            *b = 255 - *b;
-                        }
-                        return Ok(result);
-                    }
-                    return Ok(pixels);
-                }
-            }
-            return Err(JpegError(e.to_string()));
-        }
-    };
+    let mut pixels = decoder.decode()?;
 
     // For 4-component (CMYK) JPEG, the jpeg_decoder applies a CMYK color
     // transform that inverts all channels (255-x). However, for PDF streams the
@@ -124,13 +161,10 @@ pub fn decode(data: &[u8]) -> Result<Vec<u8>, JpegError> {
     if let Some(info) = decoder.info()
         && info.pixel_format == jpeg_decoder::PixelFormat::CMYK32
     {
-        let mut result = pixels;
-        for b in result.iter_mut() {
+        for b in &mut pixels {
             *b = 255 - *b;
         }
-        return Ok(result);
     }
-
     Ok(pixels)
 }
 

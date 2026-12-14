@@ -266,7 +266,10 @@ fn image_dict_form(ctx: &mut Context) -> Result<(), PsError> {
                 });
                 return Ok(());
             }
-            let mut samples = stet_graphics::jpeg::decode(&jpeg).map_err(|_| PsError::IOError)?;
+            let mut samples = match stet_graphics::jpeg::decode_start(&jpeg, total_bytes) {
+                Some(samples) => samples,
+                None => stet_graphics::jpeg::decode(&jpeg).map_err(|_| PsError::IOError)?,
+            };
             samples.truncate(total_bytes);
             from_jpeg = Some(samples);
         }
@@ -1354,6 +1357,7 @@ fn read_image_data(
             // A filter whose data source is a procedure only runs that
             // procedure now, with the image operator's operands in place.
             ctx.pump_proc_sources(entity)?;
+            ctx.files.expect_read(entity, bytes_needed);
             let mut buf = vec![0u8; bytes_needed];
             let n = ctx
                 .files

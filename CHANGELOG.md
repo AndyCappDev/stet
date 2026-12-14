@@ -35,6 +35,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   16-page document of large scans took 10.8 GB and now takes 1.2 GB. The
   images are now compressed as each page is done, and the outlines of
   glyphs, which the PDF has as text, are not kept.
+- **Images read through filters take less memory, on every output
+  device.** A filter that an image had read to its last byte kept its
+  decoder and buffers until a `restore`: a document of 42,000 small
+  `FlateDecode` images took 2.0 GB and now takes 250 MB. A JPEG whose
+  header says it has far more rows than the image, as some encoders
+  write it, is no longer decoded past the rows the image has: one page
+  took 2.7 GB and now takes 430 MB.
 - **PDF output writes repeated data once.** An image, colour profile or
   function used on several pages was in the file once for each use. Uses
   now share one copy: a document whose pages repeat their images went
