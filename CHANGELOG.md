@@ -34,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selected and searched, whether or not the font's `Encoding` names them.
 - **PDF output keeps every glyph of a CFF font that a job re-encodes in
   parts.** The codes of all but the first encoding were lost.
+- **PDF output embeds Type 1 fonts whose glyphs are not encrypted**
+  (`/lenIV -1`). They were written garbled, and readers drew nothing or
+  another font.
 - **PDF output shows `.notdef` where PostScript does.** A character the
   font's `Encoding` has no glyph for, often a space, did not advance in a
   Type 1 font, so the text after it moved left. In a CFF font, or one that

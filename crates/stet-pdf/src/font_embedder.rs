@@ -18,6 +18,7 @@ use std::sync::Arc;
 use stet_core::dict::DictKey;
 use stet_core::font_snapshot::{Frozen, FrozenDict};
 use stet_core::object::NameId;
+use stet_fonts::charstring::decrypt_charstring;
 use stet_fonts::encoding::STANDARD_ENCODING;
 use stet_fonts::geometry::Matrix;
 use stet_fonts::truetype;
@@ -54,25 +55,6 @@ fn eexec_encrypt(plaintext: &[u8]) -> Vec<u8> {
 
 /// Charstring encryption/decryption constants.
 const CS_R: u16 = 4330;
-
-/// Decrypt a Type 1 charstring.
-fn decrypt_charstring(data: &[u8], len_iv: usize) -> Vec<u8> {
-    let mut r: u16 = CS_R;
-    let mut result = Vec::with_capacity(data.len());
-    for &cipher in data {
-        let plain = cipher ^ (r >> 8) as u8;
-        result.push(plain);
-        r = (cipher as u16)
-            .wrapping_add(r)
-            .wrapping_mul(EEXEC_C1)
-            .wrapping_add(EEXEC_C2);
-    }
-    if result.len() > len_iv {
-        result[len_iv..].to_vec()
-    } else {
-        Vec::new()
-    }
-}
 
 /// Encrypt a charstring using the Type 1 charstring cipher (R=4330).
 /// Prepends `len_iv` zero bytes as the random prefix.
@@ -431,6 +413,19 @@ fn build_type1_font_file(
     let length1 = cleartext.len();
 
     // === Section 2: Private dict (to be eexec encrypted) ===
+    // A font whose charstrings are not encrypted, or start with more random
+    // bytes than the usual four, is written with those four: a reader may
+    // not know `lenIV -1`, which the Type 1 format has no word of.
+    let file_len_iv = if len_iv <= 4 { len_iv } else { 4 };
+    let glyph_bytes = |name: &str| {
+        let bytes = get_raw_charstring_bytes(fonts, charstrings, name)?;
+        Some(if file_len_iv == len_iv {
+            bytes
+        } else {
+            charstring_encrypt(&decrypt_charstring(&bytes, len_iv), file_len_iv)
+        })
+    };
+
     // Build plaintext that will be eexec-encrypted.
     let mut lines: Vec<Vec<u8>> = Vec::new();
 
@@ -439,7 +434,7 @@ fn build_type1_font_file(
     lines.push(b"/RD {string currentfile exch readstring pop} executeonly def".to_vec());
     lines.push(b"/ND {noaccess def} executeonly def".to_vec());
     lines.push(b"/NP {noaccess put} executeonly def".to_vec());
-    lines.push(format!("/lenIV {} def", len_iv).into_bytes());
+    lines.push(format!("/lenIV {} def", file_len_iv).into_bytes());
     lines.push(b"/MinFeature {16 16} def".to_vec());
     lines.push(b"/password 5839 def".to_vec());
 
@@ -463,12 +458,12 @@ fn build_type1_font_file(
         let trimmed_len = used_subrs.iter().copied().max().map(|m| m + 1).unwrap_or(0);
 
         if trimmed_len > 0 {
-            let return_stub = charstring_encrypt(&[11], len_iv);
+            let return_stub = charstring_encrypt(&[11], file_len_iv);
             lines.push(format!("/Subrs {} array", trimmed_len).into_bytes());
             #[expect(clippy::needless_range_loop)]
             for i in 0..trimmed_len {
                 let encrypted = if used_subrs.contains(&i) {
-                    charstring_encrypt(&subrs[i], len_iv)
+                    charstring_encrypt(&subrs[i], file_len_iv)
                 } else {
                     return_stub.clone()
                 };
@@ -486,7 +481,7 @@ fn build_type1_font_file(
     lines.push(format!("2 index /CharStrings {} dict dup begin", glyph_set.len()).into_bytes());
 
     // Always emit .notdef first (required for reliable binary eexec parsing)
-    if let Some(cs_bytes) = get_charstring_bytes(fonts, charstrings, ".notdef") {
+    if let Some(cs_bytes) = glyph_bytes(".notdef") {
         let mut entry = format!("/.notdef {} RD ", cs_bytes.len()).into_bytes();
         entry.extend_from_slice(&cs_bytes);
         entry.extend_from_slice(b"ND");
@@ -497,7 +492,7 @@ fn build_type1_font_file(
         if glyph_name == ".notdef" {
             continue;
         }
-        if let Some(cs_bytes) = get_charstring_bytes(fonts, charstrings, glyph_name) {
+        if let Some(cs_bytes) = glyph_bytes(glyph_name) {
             let mut entry = format!("/{} {} RD ", glyph_name, cs_bytes.len()).into_bytes();
             entry.extend_from_slice(&cs_bytes);
             entry.extend_from_slice(b"ND");
@@ -609,15 +604,6 @@ fn get_raw_charstring_bytes(
         .iter()
         .find_map(|cs| charstring(cs, name_id))
         .map(<[u8]>::to_vec)
-}
-
-/// Get charstring bytes for embedding (already encrypted from the PS font).
-fn get_charstring_bytes(
-    fonts: &FontData,
-    charstrings: &[&FrozenDict],
-    glyph_name: &str,
-) -> Option<Vec<u8>> {
-    get_raw_charstring_bytes(fonts, charstrings, glyph_name)
 }
 
 /// The charstring a CharStrings dict holds for `glyph`, if it holds a string.
@@ -927,6 +913,8 @@ struct Type1Glyphs<'d> {
     /// Every instance's CharStrings, the most complete first.
     charstrings: Vec<&'d FrozenDict>,
     private: Option<&'d FrozenDict>,
+    /// The Private dict's `lenIV`: `usize::MAX` for a negative one, whose
+    /// charstrings are not encrypted, as [`decrypt_charstring`] takes it.
     len_iv: usize,
     /// The Private dict's Subrs, decrypted.
     subrs: Vec<Vec<u8>>,
@@ -950,8 +938,8 @@ impl<'d> Type1Glyphs<'d> {
             .map(|p| &**p);
         let len_iv = private
             .and_then(|pe| fonts.get(pe, b"lenIV"))
-            .and_then(Frozen::as_i32)
-            .unwrap_or(4) as usize;
+            .and_then(Frozen::as_i64)
+            .map_or(4, |v| usize::try_from(v).unwrap_or(usize::MAX));
         let subrs = get_decrypted_subrs(fonts, private, len_iv);
         Self {
             charstrings,
