@@ -4,6 +4,8 @@
 
 //! PDF file writer — manages indirect objects, xref table, and file output.
 
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hasher};
 use std::io::Write;
 
 use flate2::Compression;
@@ -40,12 +42,30 @@ impl StreamData {
     }
 }
 
+/// A stream object: its dictionary, with the entries `data` needs, and `data`.
+fn stream_bytes(mut dict_entries: Vec<(Vec<u8>, PdfObj)>, data: &StreamData) -> Vec<u8> {
+    dict_entries.push((b"Length".to_vec(), PdfObj::Int(data.bytes.len() as i64)));
+    if data.deflated {
+        dict_entries.push((b"Filter".to_vec(), PdfObj::name("FlateDecode")));
+    }
+    let mut buf = Vec::new();
+    PdfObj::Dict(dict_entries).write_to(&mut buf);
+    buf.reserve_exact(data.bytes.len() + 32);
+    buf.extend(b"\nstream\n");
+    buf.extend(&data.bytes);
+    buf.extend(b"\nendstream");
+    buf
+}
+
 /// Manages PDF indirect objects and writes complete PDF files.
 pub struct PdfWriter {
     /// Serialized bytes for each object, indexed by object number.
     /// Index 0 is unused (PDF object numbers start at 1).
     objects: Vec<Option<Vec<u8>>>,
     next_obj: u32,
+    /// The streams [`add_stream`](Self::add_stream) wrote, by the hash of
+    /// their bytes.
+    streams: HashMap<u64, Vec<u32>>,
 }
 
 impl PdfWriter {
@@ -53,6 +73,7 @@ impl PdfWriter {
         Self {
             objects: vec![None], // index 0 unused
             next_obj: 1,
+            streams: HashMap::new(),
         }
     }
 
@@ -85,7 +106,7 @@ impl PdfWriter {
     }
 
     /// True when an object number has had its content written via
-    /// [`set_object`](Self::set_object) or [`set_stream`](Self::set_stream).
+    /// [`set_object`](Self::set_object).
     /// The form-fields writer uses this to skip emitting a parent
     /// field dict twice when multiple widgets contribute to the same
     /// container.
@@ -96,63 +117,40 @@ impl PdfWriter {
             .unwrap_or(false)
     }
 
-    /// Add a stream object with optional flate compression.
+    /// Add a stream object with optional flate compression and return its
+    /// number: that of the same stream added before, if there is one. A
+    /// document repeats the image or the color profile of one page on others,
+    /// and the file needs it once.
     pub fn add_stream(
         &mut self,
         dict_entries: Vec<(Vec<u8>, PdfObj)>,
         data: &[u8],
         compress: bool,
     ) -> u32 {
-        let n = self.alloc_obj();
-        self.set_stream(n, dict_entries, data, compress);
-        n
+        self.add_stream_data(dict_entries, &StreamData::new(data, compress))
     }
 
-    /// Add a stream object whose data is ready to write.
+    /// [`add_stream`](Self::add_stream) for data that is ready to write.
     pub fn add_stream_data(
         &mut self,
         dict_entries: Vec<(Vec<u8>, PdfObj)>,
         data: &StreamData,
     ) -> u32 {
+        let bytes = stream_bytes(dict_entries, data);
+        let mut hasher = DefaultHasher::new();
+        hasher.write(&bytes);
+        let hash = hasher.finish();
+        let same = self.streams.get(&hash).and_then(|same_hash| {
+            let same = |&&n: &&u32| self.objects[n as usize].as_ref() == Some(&bytes);
+            same_hash.iter().find(same)
+        });
+        if let Some(&n) = same {
+            return n;
+        }
         let n = self.alloc_obj();
-        self.set_stream_data(n, dict_entries, data);
+        self.objects[n as usize] = Some(bytes);
+        self.streams.entry(hash).or_default().push(n);
         n
-    }
-
-    /// Set the content of a previously allocated stream object.
-    pub fn set_stream(
-        &mut self,
-        num: u32,
-        dict_entries: Vec<(Vec<u8>, PdfObj)>,
-        data: &[u8],
-        compress: bool,
-    ) {
-        self.set_stream_data(num, dict_entries, &StreamData::new(data, compress));
-    }
-
-    fn set_stream_data(
-        &mut self,
-        num: u32,
-        mut dict_entries: Vec<(Vec<u8>, PdfObj)>,
-        data: &StreamData,
-    ) {
-        dict_entries.push((b"Length".to_vec(), PdfObj::Int(data.bytes.len() as i64)));
-        if data.deflated {
-            dict_entries.push((b"Filter".to_vec(), PdfObj::name("FlateDecode")));
-        }
-
-        let mut buf = Vec::new();
-        let dict = PdfObj::Dict(dict_entries);
-        dict.write_to(&mut buf);
-        buf.reserve_exact(data.bytes.len() + 32);
-        buf.extend(b"\nstream\n");
-        buf.extend(&data.bytes);
-        buf.extend(b"\nendstream");
-
-        while self.objects.len() <= num as usize {
-            self.objects.push(None);
-        }
-        self.objects[num as usize] = Some(buf);
     }
 
     /// Write the complete PDF to a writer.
@@ -226,5 +224,29 @@ impl PdfWriter {
         )?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dict(width: i64) -> Vec<(Vec<u8>, PdfObj)> {
+        vec![(b"Width".to_vec(), PdfObj::Int(width))]
+    }
+
+    /// A stream is shared only with one whose dictionary and data are both
+    /// the same.
+    #[test]
+    fn the_same_stream_is_written_once() {
+        let mut writer = PdfWriter::new();
+        let first = writer.add_stream(dict(4), b"samples", true);
+        let other_data = writer.add_stream(dict(4), b"sample2", true);
+        let other_dict = writer.add_stream(dict(5), b"samples", true);
+        assert_eq!(writer.add_stream(dict(4), b"samples", true), first);
+        let stored = StreamData::new(b"samples", true);
+        assert_eq!(writer.add_stream_data(dict(4), &stored), first);
+        assert_eq!([first, other_data, other_dict], [1, 2, 3]);
+        assert_eq!(writer.alloc_obj(), 4);
     }
 }

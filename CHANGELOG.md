@@ -34,8 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   until the job ends, and their images were kept uncompressed, twice: a
   16-page document of large scans took 10.8 GB and now takes 1.2 GB. The
   images are now compressed as each page is done, and the outlines of
-  glyphs, which the PDF has as text, are not kept. The files written are
-  the same.
+  glyphs, which the PDF has as text, are not kept.
+- **PDF output writes repeated data once.** An image, colour profile or
+  function used on several pages was in the file once for each use. Uses
+  now share one copy: a document whose pages repeat their images went
+  from 187 MB to 22 MB, and one with an ICC profile on every image from
+  73 MB to 13 MB.
 
 ### Fixed
 
