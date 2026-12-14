@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use stet_core::dict::DictKey;
 use stet_core::font_snapshot::{Frozen, FrozenDict};
+use stet_core::object::NameId;
 use stet_fonts::encoding::STANDARD_ENCODING;
 use stet_fonts::geometry::Matrix;
 use stet_fonts::truetype;
@@ -620,7 +621,7 @@ fn get_charstring_bytes(
 }
 
 /// The charstring a CharStrings dict holds for `glyph`, if it holds a string.
-fn charstring(charstrings: &FrozenDict, glyph: stet_core::object::NameId) -> Option<&[u8]> {
+fn charstring(charstrings: &FrozenDict, glyph: NameId) -> Option<&[u8]> {
     match charstrings.get_name(glyph)? {
         Frozen::String(bytes) => Some(bytes),
         _ => None,
@@ -959,51 +960,95 @@ impl<'d> Type1Glyphs<'d> {
             subrs,
         }
     }
+
+    /// Whether the font has a glyph named `name`.
+    fn has(&self, name: NameId) -> bool {
+        let mut all = self.charstrings.iter();
+        all.any(|cs| charstring(cs, name).is_some())
+    }
 }
 
-/// The widths of a Type 1 resource's `codes`: the glyph the first instance
-/// whose encoding names one (not `.notdef`) puts at each code — dvips
-/// re-encoded instances each encode a subset — looked up in any instance's
-/// CharStrings.
+/// What a code of a Type 1 or Type 2 resource shows.
+enum Shown {
+    /// The glyph of this name.
+    Glyph(NameId),
+    /// `.notdef`: the encoding says so, ends before the code, or names a
+    /// glyph the font lacks.
+    Notdef,
+    /// Nothing, and the text does not advance: the encoding has something
+    /// other than a name there.
+    Nothing,
+}
+
+/// What `code` shows, as `show` finds it: the glyph the first of `encodings`
+/// to name one — dvips re-encoded instances each encode a subset — puts
+/// there. `has` tells whether the font has a glyph of a name.
+fn shown(
+    fonts: &FontData,
+    encodings: &[Option<&[Frozen]>],
+    code: u16,
+    has: impl Fn(NameId) -> bool,
+) -> Shown {
+    let at_code = || encodings.iter().flatten().map(|e| e.get(usize::from(code)));
+    let names = || at_code().flatten().filter_map(Frozen::as_name);
+    if let Some(name) = names().find(|&n| fonts.name(n) != b".notdef" && has(n)) {
+        Shown::Glyph(name)
+    } else if at_code().any(|o| o.is_none_or(|o| o.as_name().is_some())) {
+        Shown::Notdef
+    } else {
+        Shown::Nothing
+    }
+}
+
+/// The widths of a Type 1 resource's `codes`, each of the glyph it
+/// [shows](shown), looked up in any instance's CharStrings. A code no text
+/// uses has none unless it names a glyph.
 fn type1_widths(
     glyphs: &Type1Glyphs,
     usage: &FontUsage,
     fonts: &FontData,
-    codes: impl IntoIterator<Item = u16> + Clone,
+    codes: impl IntoIterator<Item = u16>,
 ) -> HashMap<u16, i32> {
-    let mut widths: HashMap<u16, i32> = HashMap::new();
-    if glyphs.charstrings.is_empty() {
-        return widths;
-    }
-    for instance in &usage.all_fonts {
-        let Some(enc) = encoding_of(fonts, instance) else {
-            continue;
-        };
-        for code in codes.clone() {
-            if widths.contains_key(&code) {
-                continue;
-            }
-            let Some(glyph_name_id) = glyph_at(enc, code) else {
-                continue;
+    let encodings = encodings_of(fonts, usage);
+    let width = |name| {
+        let mut all = glyphs.charstrings.iter();
+        let bytes = all.find_map(|cs| charstring(cs, name))?;
+        let decrypted = decrypt_charstring(bytes, glyphs.len_iv);
+        extract_charstring_width(&decrypted, &glyphs.subrs).map(|w| w as i32)
+    };
+    code_widths(fonts, &encodings, usage, codes, |n| glyphs.has(n), width)
+}
+
+/// The width `width` gives the glyph each of `codes` [shows](shown): for a
+/// code no text uses, only if it names a glyph.
+fn code_widths(
+    fonts: &FontData,
+    encodings: &[Option<&[Frozen]>],
+    usage: &FontUsage,
+    codes: impl IntoIterator<Item = u16>,
+    has: impl Fn(NameId) -> bool,
+    width: impl Fn(NameId) -> Option<i32>,
+) -> HashMap<u16, i32> {
+    let notdef = fonts.find(b".notdef").and_then(&width);
+    codes
+        .into_iter()
+        .filter(|&code| code <= 255)
+        .filter_map(|code| {
+            let width = match shown(fonts, encodings, code, &has) {
+                Shown::Glyph(name) => width(name)?,
+                _ if !usage.used_codes.contains(&code) => return None,
+                Shown::Notdef => notdef?,
+                Shown::Nothing => 0,
             };
-            // Skip .notdef — a later instance may have the real glyph at this code
-            if fonts.name(glyph_name_id) == b".notdef" {
-                continue;
-            }
-            let Some(cs_bytes) = glyphs
-                .charstrings
-                .iter()
-                .find_map(|cs| charstring(cs, glyph_name_id))
-            else {
-                continue;
-            };
-            let decrypted = decrypt_charstring(cs_bytes, glyphs.len_iv);
-            if let Some(w) = extract_charstring_width(&decrypted, &glyphs.subrs) {
-                widths.insert(code, w as i32);
-            }
-        }
-    }
-    widths
+            Some((code, width))
+        })
+        .collect()
+}
+
+/// The encoding of every instance a resource draws with.
+fn encodings_of<'d>(fonts: &FontData, usage: &'d FontUsage) -> Vec<Option<&'d [Frozen]>> {
+    let instances = usage.all_fonts.iter();
+    instances.map(|font| encoding_of(fonts, font)).collect()
 }
 
 /// The glyph index a Type 42 resource draws each of `codes` with, found as
@@ -1089,11 +1134,7 @@ fn build_type1_font(writer: &mut PdfWriter, usage: &FontUsage, fonts: &FontData)
 
     // Build ToUnicode CMap — merge encoding arrays from all font instances
     // (dvips creates multiple re-encoded instances of the same base font)
-    let all_encodings: Vec<Option<&[Frozen]>> = usage
-        .all_fonts
-        .iter()
-        .map(|instance| encoding_of(fonts, instance))
-        .collect();
+    let all_encodings: Vec<Option<&[Frozen]>> = encodings_of(fonts, usage);
     let tounicode_map = build_tounicode_map_multi(fonts, &all_encodings, &usage.used_codes);
     let tounicode_ref = if !tounicode_map.is_empty() {
         let cmap_data = generate_tounicode_cmap(&tounicode_map, &font_name_str);
@@ -1136,9 +1177,13 @@ fn build_type1_font(writer: &mut PdfWriter, usage: &FontUsage, fonts: &FontData)
     let descriptor_ref =
         build_font_descriptor(writer, &usage.font_name, &bbox, flags, font_file_ref, None);
 
-    // Build Encoding with Differences array merged from all font instances
+    // Build Encoding with Differences array merged from all font instances.
+    // A name the font lacks stays: the embedded font has no glyph for it
+    // either, and a reader may take the text's meaning from it.
     let encoding_obj =
-        build_encoding_differences_multi(fonts, &all_encodings, first_char, last_char);
+        build_encoding_differences(fonts, &all_encodings, usage, first_char..=last_char, |_| {
+            true
+        });
 
     // Build Font dict
     let mut font_entries: Vec<(Vec<u8>, PdfObj)> = vec![
@@ -1168,11 +1213,7 @@ fn build_type2_font(writer: &mut PdfWriter, usage: &FontUsage, fonts: &FontData)
     let font_name_str = String::from_utf8_lossy(&usage.font_name);
 
     // Every instance's encoding: the resource draws with them all.
-    let encodings: Vec<Option<&[Frozen]>> = usage
-        .all_fonts
-        .iter()
-        .map(|instance| encoding_of(fonts, instance))
-        .collect();
+    let encodings: Vec<Option<&[Frozen]>> = encodings_of(fonts, usage);
 
     // Determine FirstChar/LastChar from used codes
     let mut first_char: u16 = 255;
@@ -1189,7 +1230,7 @@ fn build_type2_font(writer: &mut PdfWriter, usage: &FontUsage, fonts: &FontData)
     }
 
     // Widths for every code in FirstChar..LastChar, not just the used ones.
-    let widths = type2_widths(fonts, font, &encodings, first_char..=last_char);
+    let widths = type2_widths(fonts, font, usage, first_char..=last_char);
 
     // Build Widths array
     let widths_array: Vec<PdfObj> = (first_char..=last_char)
@@ -1205,8 +1246,14 @@ fn build_type2_font(writer: &mut PdfWriter, usage: &FontUsage, fonts: &FontData)
         None
     };
 
-    // Build Encoding with Differences
-    let encoding_obj = build_encoding_differences_multi(fonts, &encodings, first_char, last_char);
+    // Build Encoding with Differences. A name the font lacks is refused: the
+    // font file is the whole CFF, and a reader may fall back on its built-in
+    // encoding, which is another one.
+    let charstrings = dict_of(fonts, font, b"CharStrings");
+    let encoding_obj =
+        build_encoding_differences(fonts, &encodings, usage, first_char..=last_char, |name| {
+            charstrings.is_some_and(|cs| charstring(cs, name).is_some())
+        });
 
     // Embed raw CFF binary as FontFile3 with Subtype Type1C
     let font_file3_ref = fonts
@@ -1344,11 +1391,7 @@ pub fn build_tounicode_for_fallback(
     usage: &FontUsage,
     fonts: &FontData,
 ) -> Option<u32> {
-    let all_encodings: Vec<Option<&[Frozen]>> = usage
-        .all_fonts
-        .iter()
-        .map(|instance| encoding_of(fonts, instance))
-        .collect();
+    let all_encodings: Vec<Option<&[Frozen]>> = encodings_of(fonts, usage);
     let tounicode_map = build_tounicode_map_multi(fonts, &all_encodings, &usage.used_codes);
     if tounicode_map.is_empty() {
         return None;
@@ -1358,45 +1401,41 @@ pub fn build_tounicode_for_fallback(
     Some(writer.add_stream(Vec::new(), &cmap_data, true))
 }
 
-/// Build a PDF Encoding dict merging glyph names from multiple encodings.
+/// Build a PDF Encoding dict giving each code of a resource the glyph it
+/// [shows](shown), from every instance's encoding: dvips creates multiple
+/// re-encoded font instances from the same base font, each with only the
+/// glyphs needed for that instance.
 ///
-/// dvips creates multiple re-encoded font instances from the same base font,
-/// each with only the glyphs needed for that instance. We merge all encoding
-/// arrays so the PDF Differences contains all glyph names used across all instances.
-fn build_encoding_differences_multi(
+/// A code text uses that has no name, or one `has` refuses, is written as
+/// `.notdef`: one left out has the glyph of the font's built-in encoding, or
+/// of the standard one when the font is not embedded.
+fn build_encoding_differences(
     fonts: &FontData,
     encodings: &[Option<&[Frozen]>],
-    first_char: u16,
-    last_char: u16,
+    usage: &FontUsage,
+    codes: std::ops::RangeInclusive<u16>,
+    has: impl Fn(NameId) -> bool,
 ) -> Option<PdfObj> {
     // Build Differences array: [code1 /name1 /name2 ... codeN /nameN ...]
     // Consecutive glyph names after a code number increment the code automatically.
     let mut differences: Vec<PdfObj> = Vec::new();
     let mut need_code = true; // whether we need to emit the next code number
 
-    for code in first_char..=last_char {
-        // Find a non-.notdef glyph name from any encoding
-        let mut found_name: Option<Vec<u8>> = None;
-        for enc in encodings.iter().flatten() {
-            if let Some(id) = glyph_at(enc, code) {
-                let name_bytes = fonts.name(id);
-                if name_bytes != b".notdef" {
-                    found_name = Some(name_bytes.to_vec());
-                    break;
-                }
-            }
-        }
-
-        let Some(name_bytes) = found_name else {
+    for code in codes {
+        let name = match shown(fonts, encodings, code, &has) {
+            Shown::Glyph(name) => Some(fonts.name(name)),
+            _ if usage.used_codes.contains(&code) => Some(&b".notdef"[..]),
+            _ => None,
+        };
+        let Some(name) = name else {
             need_code = true;
             continue;
         };
-
         if need_code {
             differences.push(PdfObj::Int(code as i64));
             need_code = false;
         }
-        differences.push(PdfObj::Name(name_bytes));
+        differences.push(PdfObj::Name(name.to_vec()));
     }
 
     if differences.is_empty() {
@@ -2498,11 +2537,7 @@ fn build_type42_font(writer: &mut PdfWriter, usage: &FontUsage, fonts: &FontData
         .collect();
 
     // Build ToUnicode CMap
-    let encodings: Vec<Option<&[Frozen]>> = usage
-        .all_fonts
-        .iter()
-        .map(|instance| encoding_of(fonts, instance))
-        .collect();
+    let encodings: Vec<Option<&[Frozen]>> = encodings_of(fonts, usage);
     let tounicode_map = build_tounicode_map_multi(fonts, &encodings, &usage.used_codes);
     let tounicode_ref = if !tounicode_map.is_empty() {
         let cmap_data = generate_tounicode_cmap(&tounicode_map, &font_name_str);
@@ -2581,14 +2616,7 @@ pub fn glyph_widths(usage: &FontUsage, fonts: &FontData) -> (HashMap<u16, i32>, 
     let codes = usage.used_codes.iter().copied();
     let widths = match usage.font_type {
         1 => type1_widths(&Type1Glyphs::new(usage, fonts), usage, fonts, codes),
-        2 => {
-            let encodings: Vec<_> = usage
-                .all_fonts
-                .iter()
-                .map(|instance| encoding_of(fonts, instance))
-                .collect();
-            type2_widths(fonts, font, &encodings, codes)
-        }
+        2 => type2_widths(fonts, font, usage, codes),
         0 | 42 => match get_cidfont_descendant(fonts, font) {
             Some(cidfont) => {
                 if concatenate_sfnts(fonts, cidfont).is_none()
@@ -2620,12 +2648,13 @@ pub fn glyph_widths(usage: &FontUsage, fonts: &FontData) -> (HashMap<u16, i32>, 
     (widths, None)
 }
 
-/// The widths of a Type 2 (CFF) font's `codes`, by its Type 2 charstrings:
-/// the glyph the first of `encodings` to name one puts at each code.
+/// The widths of a Type 2 (CFF) resource's `codes`, each of the glyph it
+/// [shows](shown), by its Type 2 charstring. A code no text uses has none
+/// unless it names a glyph.
 fn type2_widths(
     fonts: &FontData,
     font: &FrozenDict,
-    encodings: &[Option<&[Frozen]>],
+    usage: &FontUsage,
     codes: impl IntoIterator<Item = u16>,
 ) -> HashMap<u16, i32> {
     let charstrings = dict_of(fonts, font, b"CharStrings");
@@ -2654,39 +2683,23 @@ fn type2_widths(
         .map(strings)
         .unwrap_or_default();
 
-    let mut widths: HashMap<u16, i32> = HashMap::new();
-    if let Some(cs) = charstrings {
-        for code in codes {
-            if code > 255 {
-                continue;
-            }
-            let mut names = encodings
-                .iter()
-                .flatten()
-                .filter_map(|enc| glyph_at(enc, code));
-            let Some(name) = names
-                .clone()
-                .find(|&n| fonts.name(n) != b".notdef")
-                .or_else(|| names.next())
-            else {
-                continue;
-            };
-            let Some(cs_bytes) = charstring(cs, name) else {
-                continue;
-            };
-            if let Ok(result) = type2_charstring::execute_type2_charstring(
-                cs_bytes,
-                &local_subrs,
-                &global_subrs,
-                default_width_x,
-                nominal_width_x,
-                false,
-            ) {
-                widths.insert(code, result.width_x as i32);
-            }
-        }
-    }
-    widths
+    let Some(charstrings) = charstrings else {
+        return HashMap::new();
+    };
+    let width = |name| {
+        type2_charstring::execute_type2_charstring(
+            charstring(charstrings, name)?,
+            &local_subrs,
+            &global_subrs,
+            default_width_x,
+            nominal_width_x,
+            false,
+        )
+        .ok()
+        .map(|glyph| glyph.width_x as i32)
+    };
+    let has = |name| charstring(charstrings, name).is_some();
+    code_widths(fonts, &encodings_of(fonts, usage), usage, codes, has, width)
 }
 
 #[cfg(test)]

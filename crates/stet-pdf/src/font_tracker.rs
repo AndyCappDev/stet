@@ -58,10 +58,8 @@ pub struct FontUsage {
     /// resources but share this set, since a dvips instance may define
     /// glyphs another one encodes.
     pub program_fonts: Vec<Arc<FrozenDict>>,
-    /// The glyph name at each code, merged over `all_entities` (`None`
-    /// where none names a glyph). Empty when the encoding could not be
-    /// read, which agrees with any other.
-    encoding: Vec<Option<NameId>>,
+    /// What each code shows, merged over `all_fonts`.
+    encoding: Codes,
     /// Writing mode of a Type 0 font: 1 for vertical, 0 otherwise. A PDF
     /// font has one, set by its CMap, so the horizontal and vertical
     /// instances of a CIDFont are separate resources.
@@ -137,12 +135,19 @@ impl FontId {
 
 /// Tracks font usage across all pages in a PDF job.
 ///
+/// Every page's text is tracked first ([`track`](Self::track)), and then the
+/// fonts are given their PDF resources ([`assign`](Self::assign)).
+///
 /// One PDF font resource serves every instance of a font whose encodings
 /// agree. Instances that map some code to different glyphs — pdftops
 /// re-encodes ZapfDingbats beside the standard one, for example — each need
 /// their own resource, since a PDF font has one encoding; they still share
 /// the font program.
 pub struct FontTracker {
+    /// Every font instance, in the order the text shows them.
+    instances: Vec<Instance>,
+    /// Font instance → its index in `instances`.
+    by_id: HashMap<FontId, usize>,
     /// Every font resource, in creation order.
     fonts: Vec<FontUsage>,
     /// Font key → indices of its resources in `fonts`.
@@ -155,9 +160,22 @@ pub struct FontTracker {
     snapshot_ids: HashMap<u32, FontId>,
 }
 
+/// A font instance and the text shown with it.
+struct Instance {
+    id: FontId,
+    /// Its first text.
+    params: TextParams,
+    /// The interpreter's copy of it.
+    root: Option<Arc<FrozenDict>>,
+    /// The character codes (or CIDs) shown.
+    used_codes: HashSet<u16>,
+}
+
 impl FontTracker {
     pub fn new() -> Self {
         Self {
+            instances: Vec::new(),
+            by_id: HashMap::new(),
             fonts: Vec::new(),
             by_key: HashMap::new(),
             instance_to_font: HashMap::new(),
@@ -176,82 +194,90 @@ impl FontTracker {
     }
 
     /// Register a Text element's font and record character usage.
-    /// Returns the PDF resource name for this font.
     ///
-    /// `fonts` supplies the font's copy, whose encoding and writing mode
-    /// decide whether it can share a resource with another instance of the
-    /// same font; without a copy, the instance joins the font's first
-    /// resource.
-    pub fn track(&mut self, params: &TextParams, fonts: Option<&FontData>) -> &str {
-        let copy = fonts.and_then(|f| f.fonts.font(params.font_snapshot?).map(|c| (f, c)));
+    /// `fonts` supplies the font's copy.
+    pub fn track(&mut self, params: &TextParams, fonts: Option<&FontData>) {
+        let copy = fonts.and_then(|f| f.fonts.font(params.font_snapshot?));
         let id = match copy {
-            Some((_, c)) => FontId::of_copy(c),
+            Some(c) => FontId::of_copy(c),
             None => self.font_id(params),
         };
         if let (Some(s), Some(_)) = (params.font_snapshot, copy) {
             self.snapshot_ids.insert(s, id);
         }
-        let idx = match self.instance_to_font.get(&id) {
-            Some(&idx) => idx,
-            None => self.add_instance(params, id, copy),
-        };
-        let usage = &mut self.fonts[idx];
+        let index = *self.by_id.entry(id).or_insert_with(|| {
+            self.instances.push(Instance {
+                id,
+                params: params.clone(),
+                root: copy.map(|c| c.root.clone()),
+                used_codes: HashSet::new(),
+            });
+            self.instances.len() - 1
+        });
+        let used_codes = &mut self.instances[index].used_codes;
 
         // Record used character codes
         if params.font_type == 0 {
             // CID font: 2-byte codes
             for chunk in params.text.chunks(2) {
                 if chunk.len() == 2 {
-                    let cid = ((chunk[0] as u16) << 8) | chunk[1] as u16;
-                    usage.used_codes.insert(cid);
+                    used_codes.insert(((chunk[0] as u16) << 8) | chunk[1] as u16);
                 }
             }
         } else {
-            for &b in &params.text {
-                usage.used_codes.insert(b as u16);
-            }
+            used_codes.extend(params.text.iter().map(|&b| u16::from(b)));
         }
-
-        &usage.pdf_name
     }
 
-    /// Place a font instance seen for the first time: in the first resource
-    /// of its font whose encoding agrees with it, or in a new one. `read` is
-    /// the copy the instance draws with, to read the encoding and writing
-    /// mode from.
-    fn add_instance(
-        &mut self,
-        params: &TextParams,
-        id: FontId,
-        read: Option<(&FontData, &FrozenFont)>,
-    ) -> usize {
-        let copy = read.map(|(_, c)| c);
+    /// Give every tracked instance its PDF font resource, once all the
+    /// document's text is tracked.
+    ///
+    /// `fonts` reads an instance's encoding and writing mode from its copy,
+    /// which decide whether it can share a resource with another instance of
+    /// the same font; without a copy, the instance joins the font's first
+    /// resource.
+    pub fn assign(&mut self, fonts: Option<&FontData>) {
+        for instance in std::mem::take(&mut self.instances) {
+            self.assign_instance(instance, fonts);
+        }
+    }
+
+    /// Place a font instance: in the first resource of its font whose
+    /// encoding agrees with it, or in a new one.
+    fn assign_instance(&mut self, instance: Instance, fonts: Option<&FontData>) {
+        let Instance {
+            id,
+            params,
+            root,
+            used_codes,
+        } = instance;
+        let read = fonts.zip(root.as_deref());
         let key = (params.font_name.clone(), params.font_type);
         // A Type 0 font's Encoding picks descendant fonts, not glyphs.
         let encoding = match read {
-            Some((f, c)) if params.font_type != 0 => glyph_encoding(f, &c.root),
+            Some((f, root)) if params.font_type != 0 => glyph_encoding(f, root),
             _ => Vec::new(),
         };
+        let encoding = Codes::new(encoding, &used_codes);
         let wmode = match read {
-            Some((f, c)) if params.font_type == 0 => Some(writing_mode(f, &c.root)),
+            Some((f, root)) if params.font_type == 0 => Some(writing_mode(f, root)),
             _ => None,
         };
         let group = self.by_key.entry(key).or_default();
         let idx = match group.iter().copied().find(|&i| {
             let usage = &self.fonts[i];
-            encodings_agree(&usage.encoding, &encoding)
+            usage.encoding.agrees(&encoding)
                 && (!usage.wmode_known || wmode.is_none_or(|w| w == usage.wmode))
         }) {
             Some(i) => {
                 let usage = &mut self.fonts[i];
-                merge_encoding(&mut usage.encoding, &encoding);
+                usage.encoding.merge(&encoding);
+                usage.used_codes.extend(used_codes);
                 if let Some(w) = wmode {
                     usage.wmode = w;
                     usage.wmode_known = true;
                 }
-                if let Some(c) = copy {
-                    usage.all_fonts.push(c.root.clone());
-                }
+                usage.all_fonts.extend(root);
                 i
             }
             None => {
@@ -261,15 +287,15 @@ impl FontTracker {
                     font_name: params.font_name.clone(),
                     font_type: params.font_type,
                     font: id,
-                    root: copy.map(|c| c.root.clone()),
-                    all_fonts: copy.map(|c| c.root.clone()).into_iter().collect(),
+                    root: root.clone(),
+                    all_fonts: root.into_iter().collect(),
                     program_fonts: Vec::new(),
                     encoding,
                     wmode: wmode.unwrap_or(0),
                     wmode_known: wmode.is_some(),
-                    used_codes: HashSet::new(),
+                    used_codes,
                     is_standard_14: STANDARD_14.contains(&params.font_name.as_slice()),
-                    sample_params: params.clone(),
+                    sample_params: params,
                     widths: HashMap::new(),
                     placements: HashMap::new(),
                 });
@@ -287,7 +313,6 @@ impl FontTracker {
             self.fonts[i].program_fonts.clone_from(&program);
         }
         self.instance_to_font.insert(id, idx);
-        idx
     }
 
     /// Look up the PDF resource name for a font instance.
@@ -369,22 +394,55 @@ fn writing_mode(fonts: &FontData, font: &FrozenDict) -> u8 {
     u8::from(wmode == Some(1) && vertical_metrics)
 }
 
-/// Whether no code names different glyphs in `a` and `b`.
-fn encodings_agree(a: &[Option<NameId>], b: &[Option<NameId>]) -> bool {
-    a.iter().zip(b).all(|pair| match pair {
-        (Some(x), Some(y)) => x == y,
-        _ => true,
-    })
+/// What the codes of a font instance, or of the instances one resource
+/// serves, show.
+struct Codes {
+    /// The glyph name at each code, `None` where there is none. Empty when
+    /// the encoding could not be read, which agrees with any other.
+    names: Vec<Option<NameId>>,
+    /// The codes without a name that text shows: each stands for `.notdef`,
+    /// and cannot be another instance's glyph.
+    blank: HashSet<u16>,
 }
 
-/// Fill the codes `into` leaves unnamed from `from`.
-fn merge_encoding(into: &mut Vec<Option<NameId>>, from: &[Option<NameId>]) {
-    if into.len() < from.len() {
-        into.resize(from.len(), None);
-    }
-    for (slot, name) in into.iter_mut().zip(from) {
-        if slot.is_none() {
-            *slot = *name;
+impl Codes {
+    fn new(names: Vec<Option<NameId>>, used: &HashSet<u16>) -> Self {
+        let mut codes = Self {
+            names,
+            blank: HashSet::new(),
+        };
+        if !codes.names.is_empty() {
+            codes.blank = used
+                .iter()
+                .copied()
+                .filter(|&c| codes.name(c).is_none())
+                .collect();
         }
+        codes
+    }
+
+    fn name(&self, code: u16) -> Option<NameId> {
+        self.names.get(usize::from(code)).copied().flatten()
+    }
+
+    /// Whether no code shows different glyphs in `self` and `other`.
+    fn agrees(&self, other: &Self) -> bool {
+        let names = self.names.iter().zip(&other.names);
+        names.into_iter().all(|pair| match pair {
+            (Some(x), Some(y)) => x == y,
+            _ => true,
+        }) && self.blank.iter().all(|&c| other.name(c).is_none())
+            && other.blank.iter().all(|&c| self.name(c).is_none())
+    }
+
+    /// Add what `other` shows.
+    fn merge(&mut self, other: &Self) {
+        if self.names.len() < other.names.len() {
+            self.names.resize(other.names.len(), None);
+        }
+        for (slot, name) in self.names.iter_mut().zip(&other.names) {
+            *slot = slot.or(*name);
+        }
+        self.blank.extend(&other.blank);
     }
 }

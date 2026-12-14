@@ -34,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selected and searched, whether or not the font's `Encoding` names them.
 - **PDF output keeps every glyph of a CFF font that a job re-encodes in
   parts.** The codes of all but the first encoding were lost.
+- **PDF output shows `.notdef` where PostScript does.** A character the
+  font's `Encoding` has no glyph for, often a space, did not advance in a
+  Type 1 font, so the text after it moved left. In a CFF font, or one that
+  is not embedded, a reader could draw a letter in its place.
 - **A font's `Encoding` may have fewer than 256 elements.** A code past
   its end crashed the interpreter, or showed a glyph from whatever array
   came next; it now shows `.notdef`, as in Ghostscript. An `Encoding`

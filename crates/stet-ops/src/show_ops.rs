@@ -5313,8 +5313,7 @@ fn emit_text_element(
 /// glyph, and there is no element.
 ///
 /// False when the glyph is to be drawn by its outline alone, as `.notdef` is
-/// without a code: it stands for no text, and a device that writes fonts
-/// takes a code for `.notdef` to be a free one.
+/// without a code: it stands for no text, so it needs none made up.
 fn emit_named_glyph_text(
     ctx: &mut Context,
     font: &OutlineFont,

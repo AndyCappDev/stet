@@ -339,6 +339,7 @@ impl PdfDevice {
         for page in &self.pages {
             content_stream::track_fonts(&page.display_list, &mut font_tracker, fonts);
         }
+        font_tracker.assign(fonts);
         if let Some(f) = fonts {
             content_stream::measure_widths(&mut font_tracker, f);
         }
