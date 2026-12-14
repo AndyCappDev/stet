@@ -34,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selected and searched, whether or not the font's `Encoding` names them.
 - **PDF output keeps every glyph of a CFF font that a job re-encodes in
   parts.** The codes of all but the first encoding were lost.
+- **A PDF font embedded as a PostScript CIDFont program draws all its
+  glyphs.** Those of the font's default width, which `/W` need not list,
+  were missing; a font with `/lenIV -1` was garbled, as were the glyphs of
+  every `FDArray` font but the first.
 - **PDF output embeds Type 1 fonts whose glyphs are not encrypted**
   (`/lenIV -1`). They were written garbled, and readers drew nothing or
   another font.

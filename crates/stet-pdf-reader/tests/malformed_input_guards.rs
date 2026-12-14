@@ -806,7 +806,7 @@ fn ps_cidfont_doc(header: &[u8]) -> Vec<u8> {
 #[test]
 fn ps_cidfont_zero_entry_size_does_not_allocate_wildly() {
     load_and_render(&ps_cidfont_doc(
-        b"/CIDCount 1000000000000 /FDBytes 0 /GDBytes 0 /SDBytes 4 /SubrCount 0 \
+        b"/CIDCount 1000000000000 /FDBytes 0 /GDBytes 0 /Private /SDBytes 4 /SubrCount 0 \
           /SubrMapOffset 0",
     ));
 }
@@ -815,11 +815,11 @@ fn ps_cidfont_zero_entry_size_does_not_allocate_wildly() {
 #[test]
 fn ps_cidfont_oversized_subr_count_does_not_allocate_wildly() {
     load_and_render(&ps_cidfont_doc(
-        b"/CIDCount 1 /FDBytes 0 /GDBytes 1 /SDBytes 0 \
+        b"/CIDCount 1 /FDBytes 0 /GDBytes 1 /Private /SDBytes 0 \
           /SubrCount 18446744073709551615 /SubrMapOffset 0",
     ));
     load_and_render(&ps_cidfont_doc(
-        b"/CIDCount 1 /FDBytes 0 /GDBytes 1 /SDBytes 18446744073709551615 \
+        b"/CIDCount 1 /FDBytes 0 /GDBytes 1 /Private /SDBytes 18446744073709551615 \
           /SubrCount 18446744073709551615 /SubrMapOffset 18446744073709551615",
     ));
 }
@@ -828,15 +828,15 @@ fn ps_cidfont_oversized_subr_count_does_not_allocate_wildly() {
 #[test]
 fn ps_cidfont_overflowing_counts_do_not_panic() {
     load_and_render(&ps_cidfont_doc(
-        b"/CIDCount 18446744073709551615 /FDBytes 0 /GDBytes 0 /SDBytes 4 \
+        b"/CIDCount 18446744073709551615 /FDBytes 0 /GDBytes 0 /Private /SDBytes 4 \
           /SubrCount 0 /SubrMapOffset 0",
     ));
     load_and_render(&ps_cidfont_doc(
         b"/CIDCount 2 /FDBytes 18446744073709551615 /GDBytes 18446744073709551615 \
-          /SDBytes 4 /SubrCount 0 /SubrMapOffset 0",
+          /Private /SDBytes 4 /SubrCount 0 /SubrMapOffset 0",
     ));
     load_and_render(&ps_cidfont_doc(
-        b"/CIDCount 9223372036854775807 /FDBytes 1 /GDBytes 1 /SDBytes 4 \
+        b"/CIDCount 9223372036854775807 /FDBytes 1 /GDBytes 1 /Private /SDBytes 4 \
           /SubrCount 0 /SubrMapOffset 0",
     ));
 }

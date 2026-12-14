@@ -10,6 +10,7 @@ use std::sync::Arc;
 use skrifa::MetadataProvider;
 use stet_fonts::cff_parser::{CffFont, parse_cff};
 use stet_fonts::charstring::{execute_charstring, execute_charstring_mm};
+use stet_fonts::cid_type0::{self, CidMap};
 use stet_fonts::encoding::{MACROMAN_ENCODING, STANDARD_ENCODING, WINANSI_ENCODING};
 use stet_fonts::geometry::PathSegment;
 use stet_fonts::geometry::{Matrix, PsPath};
@@ -1542,21 +1543,96 @@ fn create_cid_cff_from_raw(
     }))
 }
 
-/// Largest plausible byte-width for an offset field in a PS CIDFont header
-/// (`/FDBytes`, `/GDBytes`, `/SDBytes`).
-///
-/// These state how many bytes each entry of the CID map and subroutine map
-/// occupies, so they index into the font's binary segment. Eight bytes is
-/// already a 64-bit offset; anything larger is a malformed header, and left
-/// unchecked it overflows the `entry_size` and map-size products computed
-/// from it.
-const MAX_OFFSET_BYTES: usize = 8;
+/// One font of a PostScript CIDFont's `FDArray`: what its glyphs' charstrings
+/// need.
+struct PsCidFd {
+    /// The font's own matrix, then the CIDFont's.
+    font_matrix: Matrix,
+    /// `usize::MAX` for a negative `lenIV`, whose charstrings are not
+    /// encrypted, as `execute_charstring` takes it.
+    len_iv: usize,
+    subrs: Vec<Vec<u8>>,
+}
+
+/// What follows each `/key` in the text of a PostScript program.
+fn ps_values<'t>(text: &'t str, key: &str) -> impl Iterator<Item = &'t str> {
+    let name = format!("/{key}");
+    text.match_indices(&name)
+        .map(|(at, name)| &text[at + name.len()..])
+        // Not the start of a longer name.
+        .filter(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+/// The integer after the first `/key` in the text of a PostScript program.
+fn ps_int(text: &str, key: &str) -> Option<i64> {
+    ps_values(text, key)
+        .next()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// The matrix after each `/FontMatrix` in the text of a PostScript program.
+fn ps_font_matrices(text: &str) -> Vec<Matrix> {
+    ps_values(text, "FontMatrix")
+        .filter_map(|rest| {
+            let (numbers, _) = rest.trim_start().strip_prefix('[')?.split_once(']')?;
+            let v: Vec<f64> = numbers
+                .split_whitespace()
+                .map(|n| n.parse().ok())
+                .collect::<Option<_>>()?;
+            let [a, b, c, d, tx, ty] = v[..] else {
+                return None;
+            };
+            Some(Matrix::new(a, b, c, d, tx, ty))
+        })
+        .collect()
+}
+
+/// The `FDArray` fonts of a PostScript CIDFont, from the text of its program
+/// and its glyph data.
+fn ps_cid_fds(text: &str, data: &[u8]) -> Vec<PsCidFd> {
+    let (top, fd_array) = text.split_at(text.find("/FDArray").unwrap_or(0));
+    let top = ps_font_matrices(top).pop();
+    let matrices = ps_font_matrices(fd_array);
+    ps_values(fd_array, "Private")
+        .enumerate()
+        .map(|(i, private)| {
+            // Its entries end where the next font's begin.
+            let private = private.split("/Private").next().unwrap_or(private);
+            let int = |key| ps_int(private, key).and_then(|v| usize::try_from(v).ok());
+            let own = matrices.get(i).or(matrices.first()).copied();
+            let font_matrix = match (own, top) {
+                (Some(own), Some(top)) => top.concat(&own),
+                (Some(matrix), None) | (None, Some(matrix)) => matrix,
+                (None, None) => Matrix::new(0.001, 0.0, 0.0, 0.001, 0.0, 0.0),
+            };
+            PsCidFd {
+                font_matrix,
+                len_iv: ps_int(private, "lenIV")
+                    .map_or(4, |v| usize::try_from(v).unwrap_or(usize::MAX)),
+                // Without its subroutines a font still has the glyphs that
+                // call none.
+                subrs: cid_type0::subrs(
+                    data,
+                    int("SubrMapOffset").unwrap_or(0),
+                    int("SDBytes").unwrap_or(4),
+                    int("SubrCount").unwrap_or(0),
+                )
+                .unwrap_or_default(),
+            }
+        })
+        .collect()
+}
 
 /// Create a CID font from a PostScript CIDFont program (Resource-CIDFont).
 ///
-/// These contain CIDFontType 0 definitions with binary charstring data after
-/// `StartData`. The binary data layout: CID map (GDBytes×CIDCount) followed
-/// by subroutines and charstring data indexed by offsets in the CID map.
+/// These are CIDFontType 0 fonts with their charstrings in binary data after
+/// `StartData`, which [`cid_type0`] reads. The numbers it needs are in the
+/// PostScript before that, which is not executed: they are looked up by name.
 fn create_cid_from_ps_cidfont(font_data: &[u8], metrics: CidMetrics) -> Result<PdfFont, PdfError> {
     let CidMetrics {
         default_width,
@@ -1567,176 +1643,62 @@ fn create_cid_from_ps_cidfont(font_data: &[u8], metrics: CidMetrics) -> Result<P
         dw2,
         w2,
     } = metrics;
-    let text = String::from_utf8_lossy(font_data);
 
-    // Extract key parameters from the PS header
-    let get_int = |key: &str| -> Option<usize> {
-        let pat = format!("/{key}");
-        let idx = text.find(&pat)?;
-        let rest = &text[idx + pat.len()..];
-        rest.split_whitespace().next()?.parse().ok()
-    };
+    // Format: "(Binary) NNNN StartData<whitespace><binary data>". One
+    // whitespace character, or a CR LF, ends the `StartData` token; the next
+    // byte is data, whatever it is.
+    const START_DATA: &[u8] = b"StartData";
+    let pos = font_data
+        .windows(START_DATA.len())
+        .position(|w| w == START_DATA)
+        .ok_or_else(|| PdfError::Other("PS CIDFont: no StartData found".into()))?;
+    let after = &font_data[pos + START_DATA.len()..];
+    let data = after
+        .strip_prefix(b"\r\n")
+        .or(after.get(1..))
+        .unwrap_or_default();
+    let text = String::from_utf8_lossy(&font_data[..pos]);
 
-    // These six drive every allocation and offset below, and all six come
-    // from the font program's own text header. `get_int` parses into `usize`,
-    // so a negative is already rejected — but a value like 2^64-1 parses
-    // fine, and the products it forms overflow. The byte-width fields are
-    // held to `MAX_OFFSET_BYTES` (they index into the binary segment, so a
-    // width past 8 is meaningless), and the counts are bounded below against
-    // the data actually present rather than against a made-up ceiling.
-    let cid_count = get_int("CIDCount").unwrap_or(0);
-    let fd_bytes = get_int("FDBytes").unwrap_or(0);
-    let gd_bytes = get_int("GDBytes").unwrap_or(4);
-    let subr_map_offset = get_int("SubrMapOffset").unwrap_or(0);
-    let sd_bytes = get_int("SDBytes").unwrap_or(4);
-    let subr_count = get_int("SubrCount").unwrap_or(0);
-    if fd_bytes > MAX_OFFSET_BYTES || gd_bytes > MAX_OFFSET_BYTES || sd_bytes > MAX_OFFSET_BYTES {
-        return Err(PdfError::Other(
-            "PS CIDFont: implausible FDBytes/GDBytes/SDBytes".into(),
-        ));
-    }
+    // The numbers are the file's, and `cid_type0` checks each against the
+    // data before it reads or reserves anything.
+    let int = |key| ps_int(&text, key).and_then(|v| usize::try_from(v).ok());
+    let map = CidMap::new(
+        int("CIDCount").unwrap_or(0),
+        int("CIDMapOffset").unwrap_or(0),
+        int("FDBytes").unwrap_or(0),
+        int("GDBytes").unwrap_or(4),
+    )
+    .map_err(PdfError::Other)?;
+    let fds = ps_cid_fds(&text, data);
 
-    let len_iv = get_int("lenIV").unwrap_or(4) as u16;
-
-    // Extract FontMatrix from the FDArray Private dict
-    let font_matrix = if let Some(fm_idx) = text.find("/FontMatrix") {
-        let rest = &text[fm_idx..];
-        if let Some(start) = rest.find('[') {
-            let end_bracket = rest[start..].find(']').unwrap_or(50) + start;
-            let vals: Vec<f64> = rest[start + 1..end_bracket]
-                .split_whitespace()
-                .filter_map(|s| s.parse().ok())
-                .collect();
-            if vals.len() == 6 {
-                Matrix::new(vals[0], vals[1], vals[2], vals[3], vals[4], vals[5])
-            } else {
-                Matrix::new(0.001, 0.0, 0.0, 0.001, 0.0, 0.0)
-            }
-        } else {
-            Matrix::new(0.001, 0.0, 0.0, 0.001, 0.0, 0.0)
-        }
-    } else {
-        Matrix::new(0.001, 0.0, 0.0, 0.001, 0.0, 0.0)
-    };
-
-    // Extract subrs from the Private dict (OtherSubrs / Subrs style)
-    // For PS CIDFonts, subroutines are in the binary data, not in the PS text.
-
-    // Find the binary data after "StartData"
-    // Format: "(Binary) NNNN StartData<whitespace><binary data>"
-    // The binary data begins after "StartData" + one whitespace byte.
-    // We must NOT skip \x00 bytes — they are part of the binary CID map.
-    let binary_data = {
-        let sd_marker = b"StartData";
-        let pos = font_data
-            .windows(sd_marker.len())
-            .position(|w| w == sd_marker)
-            .ok_or_else(|| PdfError::Other("PS CIDFont: no StartData found".into()))?;
-        let after = &font_data[pos + sd_marker.len()..];
-        // Skip only ASCII whitespace (space, tab, CR, LF) — NOT null bytes
-        let skip = after
-            .iter()
-            .position(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-            .unwrap_or(0);
-        &font_data[pos + sd_marker.len() + skip..]
-    };
-
-    // Parse CID map: CIDCount × (FDBytes + GDBytes) bytes.
-    //
-    // `entry_size` must be at least 1. At zero, `cid_map_size` is zero for any
-    // `cid_count`, so the length check below passes and `CIDCount` stays
-    // completely unbounded — the reservation that follows then tries to
-    // allocate terabytes from a 700-byte file.
-    let entry_size = fd_bytes + gd_bytes;
-    if entry_size == 0 {
-        return Err(PdfError::Other(
-            "PS CIDFont: FDBytes + GDBytes is zero".into(),
-        ));
-    }
-    let Some(cid_map_size) = cid_count.checked_mul(entry_size) else {
-        return Err(PdfError::Other("PS CIDFont: CID map size overflows".into()));
-    };
-    if binary_data.len() < cid_map_size {
-        return Err(PdfError::Other(
-            "PS CIDFont: binary data too short for CID map".into(),
-        ));
-    }
-    // With `entry_size >= 1`, the check above bounds `cid_count` by the length
-    // of the binary segment, so the reservation below is bounded by the file.
-
-    // Read charstring offsets for each CID
-    let read_be = |data: &[u8], off: usize, n: usize| -> usize {
-        let mut val = 0usize;
-        for i in 0..n {
-            if off + i < data.len() {
-                val = (val << 8) | data[off + i] as usize;
-            }
-        }
-        val
-    };
-
-    let mut cid_offsets: Vec<usize> = Vec::with_capacity(cid_count + 1);
-    for c in 0..cid_count {
-        let entry_off = c * entry_size + fd_bytes;
-        let offset = read_be(binary_data, entry_off, gd_bytes);
-        cid_offsets.push(offset);
-    }
-    // Sentinel: end of last charstring = start of subroutine map
-    cid_offsets.push(subr_map_offset);
-
-    // Parse subroutine offsets.
-    //
-    // The bounds check has to happen *before* the reservation, not after:
-    // reserving `subr_count` entries up front is what turns a bogus
-    // `/SubrCount` into a "capacity overflow" panic (in release as well as
-    // debug) or a multi-exabyte allocation, and the check below never gets the
-    // chance to reject it. The arithmetic is checked for the same reason —
-    // `subr_map_offset + (subr_count + 1) * sd_bytes` overflows to a small
-    // number for large inputs, which would make the check *pass*.
-    let subr_map_fits = sd_bytes > 0
-        && subr_count
-            .checked_add(1)
-            .and_then(|n| n.checked_mul(sd_bytes))
-            .and_then(|n| n.checked_add(subr_map_offset))
-            .is_some_and(|end| end <= binary_data.len());
-
-    let mut subrs: Vec<Vec<u8>> = Vec::new();
-    if subr_count > 0 && subr_map_fits {
-        subrs.reserve(subr_count);
-        let mut sub_offsets: Vec<usize> = Vec::with_capacity(subr_count + 1);
-        for i in 0..=subr_count {
-            let off = read_be(binary_data, subr_map_offset + i * sd_bytes, sd_bytes);
-            sub_offsets.push(off);
-        }
-        for i in 0..subr_count {
-            let start = sub_offsets[i];
-            let end = sub_offsets[i + 1];
-            if start < end && end <= binary_data.len() {
-                subrs.push(binary_data[start..end].to_vec());
-            } else {
-                subrs.push(Vec::new());
-            }
-        }
-    }
-
-    // Execute charstrings for each CID that has a width entry
+    // Every glyph of the font: `/W` need not list one of the default width.
+    // The charstrings of a font lie one after another, so together they are
+    // no longer than its data. A map that says otherwise, to have the same
+    // bytes run for every CID, is followed only that far.
     let mut paths = HashMap::new();
-    for &cid in cid_widths.keys() {
-        let c = cid as usize;
-        if c >= cid_count {
-            continue;
+    let mut unread = data.len();
+    for cid in 0..=u16::MAX {
+        if usize::from(cid) >= map.cid_count() {
+            break;
         }
-        let cs_start = cid_offsets[c];
-        let cs_end = cid_offsets[c + 1];
-        if cs_start >= cs_end || cs_end > binary_data.len() {
+        let Some((fd, charstring)) = map.glyph(data, cid.into()) else {
             continue;
-        }
-        let charstring = &binary_data[cs_start..cs_end];
-        if let Ok(result) = execute_charstring(charstring, &subrs, len_iv.into(), false) {
-            let path = result.path.transform(&font_matrix);
-            paths.insert(cid, path);
+        };
+        let Some(left) = unread.checked_sub(charstring.len()) else {
+            break;
+        };
+        unread = left;
+        if let Some(fd) = fds.get(fd)
+            && let Ok(result) = execute_charstring(charstring, &fd.subrs, fd.len_iv, false)
+        {
+            paths.insert(cid, result.path.transform(&fd.font_matrix));
         }
     }
+    let font_matrix = fds
+        .first()
+        .map_or(Matrix::new(0.001, 0.0, 0.0, 0.001, 0.0, 0.0), |fd| {
+            fd.font_matrix
+        });
 
     // Create dummy CffFont with pre-computed paths
     let dummy_cff = stet_fonts::cff_parser::CffFont {
