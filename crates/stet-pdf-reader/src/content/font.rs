@@ -5,6 +5,7 @@
 //! PDF font resolution and glyph rendering.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use skrifa::MetadataProvider;
@@ -1551,7 +1552,8 @@ struct PsCidFd {
     /// `usize::MAX` for a negative `lenIV`, whose charstrings are not
     /// encrypted, as `execute_charstring` takes it.
     len_iv: usize,
-    subrs: Vec<Vec<u8>>,
+    /// Shared by fonts that give the same table.
+    subrs: Rc<Vec<Vec<u8>>>,
 }
 
 /// What follows each `/key` in the text of a PostScript program.
@@ -1598,6 +1600,35 @@ fn ps_cid_fds(text: &str, data: &[u8]) -> Vec<PsCidFd> {
     let (top, fd_array) = text.split_at(text.find("/FDArray").unwrap_or(0));
     let top = ps_font_matrices(top).pop();
     let matrices = ps_font_matrices(fd_array);
+    // Each table and its subroutines have their own place in the data, so
+    // together they are no longer than it. A program that names more, in as
+    // many fonts as its text has room for, gets subroutines only that far.
+    let mut uncopied = data.len();
+    let mut tables: HashMap<[usize; 3], Rc<Vec<Vec<u8>>>> = HashMap::new();
+    let mut subrs = |offset: usize, sd_bytes: usize, count: usize| {
+        if let Some(subrs) = tables.get(&[offset, sd_bytes, count]) {
+            return subrs.clone();
+        }
+        // Without its subroutines a font still has the glyphs that call
+        // none.
+        let subrs = (uncopied > 0)
+            .then(|| cid_type0::subrs(data, offset, sd_bytes, count).ok())
+            .flatten()
+            .unwrap_or_default();
+        let size = subrs.iter().map(|subr| subr.len() + sd_bytes).sum();
+        let subrs = match uncopied.checked_sub(size) {
+            Some(left) => {
+                uncopied = left;
+                Rc::new(subrs)
+            }
+            None => {
+                uncopied = 0;
+                Rc::default()
+            }
+        };
+        tables.insert([offset, sd_bytes, count], subrs.clone());
+        subrs
+    };
     ps_values(fd_array, "Private")
         .enumerate()
         .map(|(i, private)| {
@@ -1614,15 +1645,11 @@ fn ps_cid_fds(text: &str, data: &[u8]) -> Vec<PsCidFd> {
                 font_matrix,
                 len_iv: ps_int(private, "lenIV")
                     .map_or(4, |v| usize::try_from(v).unwrap_or(usize::MAX)),
-                // Without its subroutines a font still has the glyphs that
-                // call none.
-                subrs: cid_type0::subrs(
-                    data,
+                subrs: subrs(
                     int("SubrMapOffset").unwrap_or(0),
                     int("SDBytes").unwrap_or(4),
                     int("SubrCount").unwrap_or(0),
-                )
-                .unwrap_or_default(),
+                ),
             }
         })
         .collect()
@@ -5517,6 +5544,52 @@ mod document_fonts_tests {
             1,
             "the count of bytes started again from nothing"
         );
+    }
+}
+
+#[cfg(test)]
+mod ps_cidfont_tests {
+    use super::*;
+
+    /// A font whose program has a thousand `FDArray` fonts, each with the
+    /// `SubrMapOffset` that `offset` gives for it, and subroutines about as
+    /// long as its data. Returns the bytes copied, counting a table that
+    /// fonts share once, and the length of the data.
+    fn copied(offset: impl Fn(usize) -> usize) -> (usize, usize) {
+        let mut data = vec![0u8; 4000];
+        // Every offset pair in the first half says 2000 to 4000.
+        data[..2000]
+            .as_chunks_mut()
+            .0
+            .fill([0x07, 0xD0, 0x0F, 0xA0]);
+        let text: String = (0..1000)
+            .map(|i| {
+                format!(
+                    "/Private /SubrMapOffset {} def /SDBytes 2 def /SubrCount 1 def\n",
+                    offset(i)
+                )
+            })
+            .collect();
+        let fds = ps_cid_fds(&format!("/FDArray {text}"), &data);
+        assert_eq!(fds.len(), 1000);
+        assert_eq!(fds[0].subrs[0].len(), 2000);
+        let tables: HashMap<_, _> = fds.iter().map(|f| (Rc::as_ptr(&f.subrs), f)).collect();
+        let copied = tables
+            .values()
+            .flat_map(|f| f.subrs.iter())
+            .map(Vec::len)
+            .sum();
+        (copied, data.len())
+    }
+
+    /// Each `FDArray` font had its own copy of its subroutines, however many
+    /// fonts the program names: a small file could take any amount of
+    /// memory.
+    #[test]
+    fn many_fonts_do_not_copy_the_data_many_times() {
+        assert_eq!(copied(|_| 0).0, 2000);
+        let (copied, len) = copied(|i| (i % 400) * 4);
+        assert!(copied <= len, "{copied}");
     }
 }
 

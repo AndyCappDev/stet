@@ -38,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   glyphs.** Those of the font's default width, which `/W` need not list,
   were missing; a font with `/lenIV -1` was garbled, as were the glyphs of
   every `FDArray` font but the first.
+- **A malformed CIDFont no longer takes gigabytes of memory.** A table
+  that has thousands of subroutines cover the same bytes was copied as
+  it stood.
 - **PDF output embeds Type 1 fonts whose glyphs are not encrypted**
   (`/lenIV -1`). They were written garbled, and readers drew nothing or
   another font.

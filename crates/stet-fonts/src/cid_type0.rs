@@ -114,6 +114,9 @@ pub fn directory_glyph(entry: &[u8], fd_bytes: usize) -> Option<(usize, &[u8])> 
 ///
 /// The whole offset table must lie inside `data`. A subroutine whose own
 /// bytes do not is returned empty, so the numbering of the others holds.
+/// So is one that would make them all longer than `data`: subroutines lie
+/// one after another, and a table that has many of them cover the same
+/// bytes is malformed, and copying them would take any amount of memory.
 pub fn subrs(
     data: &[u8],
     subr_map_offset: usize,
@@ -136,9 +139,17 @@ pub fn subrs(
         .and_then(|end| data.get(subr_map_offset..end))
         .ok_or("CIDFont: subroutine map outside the glyph data")?;
     let offsets: Vec<usize> = map.chunks_exact(sd_bytes).map(read_be).collect();
+    let mut uncopied = data.len();
     Ok(offsets
         .windows(2)
-        .map(|w| data.get(w[0]..w[1]).unwrap_or_default().to_vec())
+        .map(|w| {
+            let subr = data.get(w[0]..w[1]).unwrap_or_default();
+            let Some(left) = uncopied.checked_sub(subr.len()) else {
+                return Vec::new();
+            };
+            uncopied = left;
+            subr.to_vec()
+        })
         .collect())
 }
 
@@ -215,6 +226,12 @@ mod tests {
         assert!(subrs(&d, 0, 1, 100).is_err());
         assert!(subrs(&d, 0, 1, usize::MAX).is_err());
         assert!(subrs(&d, 0, 0, 1).is_err());
+        // Subroutines 0 and 2 both cover all the data: one copy of it.
+        let d = [0u8, 7, 0, 7, b'a', b'b', b'c'];
+        assert_eq!(
+            subrs(&d, 0, 1, 3).unwrap(),
+            [d.to_vec(), Vec::new(), Vec::new()]
+        );
         // No subroutines, no table.
         assert_eq!(subrs(&d, 0, 0, 0).unwrap(), Vec::<Vec<u8>>::new());
         assert_eq!(subrs(&d, 100, 1, 0).unwrap(), Vec::<Vec<u8>>::new());
