@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A Type 1 glyph with a malformed charstring is drawn as Ghostscript
+  draws it.** An operator with fewer operands than it takes stopped
+  `show`, `stringwidth`, `charpath` and the other show operators with
+  `invalidfont`; it is now passed over and the rest of the glyph drawn.
+  A glyph calling a subroutine the font does not have also stopped them;
+  it now draws nothing and keeps the width it set; one calling a
+  negative subroutine number ran subroutine 0 instead, which drew stray
+  marks beside the text of a poppler `pdftops` conversion. `xshow`, `yshow` and
+  `xyshow` left either glyph out without a word, and now draw it as the
+  others do. The PDF reader, which runs the same charstrings, draws them
+  the same way. A glyph that runs past the interpreter's limits, which
+  no real font comes near, is `invalidfont` in every show operator,
+  where `xshow`, and `stringwidth` and `charpath` in a CIDFont, left it
+  out. `charpath` in a CIDFont with no glyph for a CID, not even CID 0,
+  now moves by the font's `DW`, as `show` does, where it did not move.
+
 ## [0.13.0] — 2026-12-15
 
 ### Added

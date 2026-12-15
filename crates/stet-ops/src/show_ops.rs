@@ -4492,7 +4492,7 @@ fn measure_cid_run(
         }
     } else {
         // CIDFontType 0 (CFF or Type 1 charstrings)
-        let source = CidGlyphSource::of(ctx, cidfont_entity).ok().flatten();
+        let source = CidGlyphSource::of(ctx, cidfont_entity)?.ok_or(PsError::InvalidFont)?;
 
         let combined_fm = type0_fm.multiply(&cidfont_fm);
         let dw = ctx
@@ -4503,10 +4503,7 @@ fn measure_cid_run(
             .unwrap_or(1000);
 
         for cid in cids {
-            let glyph = match &source {
-                Some(source) => source.glyph(ctx, cidfont_entity, *cid).ok().flatten(),
-                None => None,
-            };
+            let glyph = source.glyph(ctx, cidfont_entity, *cid)?;
             let (width, outline) = glyph.map_or(((dw as f64, 0.0), Default::default()), |g| {
                 ((g.width_x, g.width_y), g.segments)
             });
@@ -4687,22 +4684,31 @@ fn charpath_cid_run(
         let source = CidGlyphSource::of(ctx, cidfont_entity)?.ok_or(PsError::InvalidFont)?;
 
         let combined_fm = type0_fm.multiply(&cidfont_fm);
+        let dw = ctx
+            .names
+            .find(b"DW")
+            .and_then(|id| ctx.dicts.get(cidfont_entity, &DictKey::Name(id)))
+            .and_then(|obj| obj.as_i32())
+            .unwrap_or(1000);
 
         for cid in cids {
-            if let Ok(Some(glyph)) = source.glyph(ctx, cidfont_entity, *cid) {
-                let width = (glyph.width_x, glyph.width_y);
-                let place = cid_metrics.place(ctx, *cid, width, &glyph.segments, 1.0)?;
-                if !glyph.segments.is_empty() {
-                    // From origin 0 in vertical writing.
-                    let (gx, gy) = place.origin(&combined_fm, (cur_x, cur_y));
-                    let user_path = transform_segments(&glyph.segments, &combined_fm, gx, gy);
-                    let device_path = ctm_transform_path(&user_path, &ctm);
-                    append_path_to_current(&mut ctx.gstate.path, device_path);
-                }
-                let (wx, wy) = place.advance(&combined_fm);
-                cur_x += wx;
-                cur_y += wy;
+            // Not even CID 0 has a glyph: an empty one of the default
+            // width, as `show` takes it.
+            let (width, segments) = match source.glyph(ctx, cidfont_entity, *cid)? {
+                Some(glyph) => ((glyph.width_x, glyph.width_y), glyph.segments),
+                None => ((f64::from(dw), 0.0), Default::default()),
+            };
+            let place = cid_metrics.place(ctx, *cid, width, &segments, 1.0)?;
+            if !segments.is_empty() {
+                // From origin 0 in vertical writing.
+                let (gx, gy) = place.origin(&combined_fm, (cur_x, cur_y));
+                let user_path = transform_segments(&segments, &combined_fm, gx, gy);
+                let device_path = ctm_transform_path(&user_path, &ctm);
+                append_path_to_current(&mut ctx.gstate.path, device_path);
             }
+            let (wx, wy) = place.advance(&combined_fm);
+            cur_x += wx;
+            cur_y += wy;
         }
     }
     ctx.gstate.current_point = Some(ctm.transform_point(cur_x, cur_y));
@@ -4904,10 +4910,8 @@ fn render_show_displaced(
     let (paint_type, stroke_width_dev) = get_paint_info(ctx, font.entity, &font.glyph_space, &ctm);
 
     for (i, &byte) in bytes.iter().enumerate() {
-        // A glyph whose charstring fails to run is left out, here alone of
-        // the show operators, as it always has been.
         let glyph = match font.encoded(ctx, byte) {
-            Some(name) => font.glyph(ctx, name).unwrap_or(None).map(|g| (name, g)),
+            Some(name) => font.glyph(ctx, name)?.map(|g| (name, g)),
             None => None,
         };
         let (gx, gy) = match &glyph {
@@ -5126,16 +5130,13 @@ fn show_cid_run_displaced(
         }
     } else {
         // CIDFontType 0 (CFF or Type 1 charstrings)
-        let source = CidGlyphSource::of(ctx, cidfont_entity).ok().flatten();
+        let source = CidGlyphSource::of(ctx, cidfont_entity)?.ok_or(PsError::InvalidFont)?;
         let combined_fm = type0_fm.multiply(&cidfont_fm);
         let (paint_type, stroke_width_dev) =
             get_paint_info(ctx, cidfont_entity, &combined_fm, &ctm);
 
         for (i, cid) in cids.iter().enumerate() {
-            let glyph = match &source {
-                Some(source) => source.glyph(ctx, cidfont_entity, *cid).ok().flatten(),
-                None => None,
-            };
+            let glyph = source.glyph(ctx, cidfont_entity, *cid)?;
             let placed = match &glyph {
                 Some(glyph) => {
                     let width = (glyph.width_x, glyph.width_y);

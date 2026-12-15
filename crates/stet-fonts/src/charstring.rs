@@ -68,6 +68,14 @@ pub type CharstringLookup<'a> = dyn Fn(&str) -> Option<Vec<u8>> + 'a;
 ///
 /// If `width_only` is true, path operations are skipped — only width is extracted.
 /// If `cs_lookup` is provided, seac (composite characters) can look up component charstrings.
+///
+/// A malformed glyph is drawn as Ghostscript draws it. An operator with too
+/// few operands is ignored. A call to a subroutine the font does not have
+/// leaves the glyph with no outline but the width it set. A charstring
+/// that ends without `endchar`, or a number cut short, ends the glyph
+/// there. The error is kept for a glyph that runs past
+/// [`MAX_CHARSTRING_BYTES`] or nests subroutines too deeply, as this and
+/// the other `execute_charstring` functions do.
 pub fn execute_charstring(
     charstring: &[u8],
     subrs: &[Vec<u8>],
@@ -101,14 +109,7 @@ pub fn execute_charstring_mm(
     let mut interp = CharstringInterp::new(subrs, len_iv, width_only, cs_lookup);
     interp.weight_vector = weight_vector.map(|wv| wv.to_vec());
     interp.execute(&decrypted)?;
-    Ok(CharstringResult {
-        path: interp.path,
-        width_x: interp.width_x,
-        width_y: interp.width_y,
-        lsb_x: interp.lsb_x,
-        lsb_y: interp.lsb_y,
-        seac: None,
-    })
+    Ok(interp.into_result())
 }
 
 /// Execute a charstring for seac (accent composition), applying an offset.
@@ -137,14 +138,7 @@ pub fn execute_charstring_with_offset_mm(
     interp.y = offset_y;
     interp.weight_vector = weight_vector.map(|wv| wv.to_vec());
     interp.execute(&decrypted)?;
-    Ok(CharstringResult {
-        path: interp.path,
-        width_x: interp.width_x,
-        width_y: interp.width_y,
-        lsb_x: interp.lsb_x,
-        lsb_y: interp.lsb_y,
-        seac: None,
-    })
+    Ok(interp.into_result())
 }
 
 /// Internal charstring interpreter state.
@@ -177,6 +171,9 @@ struct CharstringInterp<'a> {
     /// Bytes of charstring run so far, each subroutine counted every time
     /// it is called: see [`MAX_CHARSTRING_BYTES`].
     bytes_run: usize,
+    /// The glyph called a subroutine the font does not have: it is drawn
+    /// with no outline ([`Self::fail`]).
+    failed: bool,
 }
 
 impl<'a> CharstringInterp<'a> {
@@ -206,6 +203,39 @@ impl<'a> CharstringInterp<'a> {
             weight_vector: None,
             seac_accent_offset: None,
             bytes_run: 0,
+            failed: false,
+        }
+    }
+
+    /// An operator found fewer operands than it takes. It is ignored and
+    /// the operands there are dropped, and the glyph goes on: Ghostscript
+    /// draws such a glyph, and the Type 2 interpreter
+    /// ([`crate::type2_charstring`]) does the same.
+    fn too_few_operands(&mut self) {
+        self.stack.clear();
+    }
+
+    /// End the glyph, which is then drawn with no outline but keeps the
+    /// width it has set, as Ghostscript draws a glyph whose charstring
+    /// calls a subroutine the font does not have.
+    fn fail(&mut self) {
+        self.failed = true;
+        self.done = true;
+    }
+
+    /// What the glyph built: its outline, or none when it failed.
+    fn into_result(self) -> CharstringResult {
+        CharstringResult {
+            path: if self.failed {
+                PsPath::new()
+            } else {
+                self.path
+            },
+            width_x: self.width_x,
+            width_y: self.width_y,
+            lsb_x: self.lsb_x,
+            lsb_y: self.lsb_y,
+            seac: None,
         }
     }
 
@@ -278,7 +308,8 @@ impl<'a> CharstringInterp<'a> {
                 4 => {
                     // vmoveto: dy
                     if self.stack.is_empty() {
-                        return Err("vmoveto: stack underflow".to_string());
+                        self.too_few_operands();
+                        continue;
                     }
                     let dy = self.stack.pop().unwrap();
                     self.y += dy;
@@ -290,7 +321,8 @@ impl<'a> CharstringInterp<'a> {
                 5 => {
                     // rlineto: dx dy
                     if self.stack.len() < 2 {
-                        return Err("rlineto: stack underflow".to_string());
+                        self.too_few_operands();
+                        continue;
                     }
                     self.open_subpath();
                     let dy = self.stack.pop().unwrap();
@@ -304,7 +336,8 @@ impl<'a> CharstringInterp<'a> {
                 6 => {
                     // hlineto: dx
                     if self.stack.is_empty() {
-                        return Err("hlineto: stack underflow".to_string());
+                        self.too_few_operands();
+                        continue;
                     }
                     self.open_subpath();
                     let dx = self.stack.pop().unwrap();
@@ -316,7 +349,8 @@ impl<'a> CharstringInterp<'a> {
                 7 => {
                     // vlineto: dy
                     if self.stack.is_empty() {
-                        return Err("vlineto: stack underflow".to_string());
+                        self.too_few_operands();
+                        continue;
                     }
                     self.open_subpath();
                     let dy = self.stack.pop().unwrap();
@@ -328,7 +362,8 @@ impl<'a> CharstringInterp<'a> {
                 8 => {
                     // rrcurveto: dx1 dy1 dx2 dy2 dx3 dy3
                     if self.stack.len() < 6 {
-                        return Err("rrcurveto: stack underflow".to_string());
+                        self.too_few_operands();
+                        continue;
                     }
                     self.open_subpath();
                     let dy3 = self.stack.pop().unwrap();
@@ -365,12 +400,15 @@ impl<'a> CharstringInterp<'a> {
                 10 => {
                     // callsubr: index
                     if self.stack.is_empty() {
-                        return Err("callsubr: stack underflow".to_string());
+                        self.too_few_operands();
+                        continue;
                     }
-                    let idx = self.stack.pop().unwrap() as usize;
-                    if idx >= self.subrs.len() {
-                        return Err(format!("callsubr: index {} out of range", idx));
+                    let idx = self.stack.pop().unwrap();
+                    if idx < 0.0 || idx as usize >= self.subrs.len() {
+                        self.fail();
+                        return Ok(());
                     }
+                    let idx = idx as usize;
                     self.charge(self.subrs[idx].len())?;
                     let subr_data = decrypt_charstring(&self.subrs[idx], self.len_iv);
                     self.execute_inner(&subr_data, depth + 1)?;
@@ -393,7 +431,8 @@ impl<'a> CharstringInterp<'a> {
                     // Sets sidebearing and width. Does NOT emit a MoveTo —
                     // the first real moveto in the glyph body will do that.
                     if self.stack.len() < 2 {
-                        return Err("hsbw: stack underflow".to_string());
+                        self.too_few_operands();
+                        continue;
                     }
                     let wx = self.stack.pop().unwrap();
                     let sbx = self.stack.pop().unwrap();
@@ -422,7 +461,8 @@ impl<'a> CharstringInterp<'a> {
                 21 => {
                     // rmoveto: dx dy
                     if self.stack.len() < 2 {
-                        return Err("rmoveto: stack underflow".to_string());
+                        self.too_few_operands();
+                        continue;
                     }
                     let dy = self.stack.pop().unwrap();
                     let dx = self.stack.pop().unwrap();
@@ -436,7 +476,8 @@ impl<'a> CharstringInterp<'a> {
                 22 => {
                     // hmoveto: dx
                     if self.stack.is_empty() {
-                        return Err("hmoveto: stack underflow".to_string());
+                        self.too_few_operands();
+                        continue;
                     }
                     let dx = self.stack.pop().unwrap();
                     self.x += dx;
@@ -449,7 +490,8 @@ impl<'a> CharstringInterp<'a> {
                 30 => {
                     // vhcurveto: dy1 dx2 dy2 dx3
                     if self.stack.len() < 4 {
-                        return Err("vhcurveto: stack underflow".to_string());
+                        self.too_few_operands();
+                        continue;
                     }
                     self.open_subpath();
                     let dx3 = self.stack.pop().unwrap();
@@ -478,7 +520,8 @@ impl<'a> CharstringInterp<'a> {
                 31 => {
                     // hvcurveto: dx1 dx2 dy2 dy3
                     if self.stack.len() < 4 {
-                        return Err("hvcurveto: stack underflow".to_string());
+                        self.too_few_operands();
+                        continue;
                     }
                     self.open_subpath();
                     let dy3 = self.stack.pop().unwrap();
@@ -573,7 +616,8 @@ impl<'a> CharstringInterp<'a> {
                 // seac: asb adx ady bchar achar
                 // Builds a composite glyph from base + accent characters
                 if self.stack.len() < 5 {
-                    return Err("seac: stack underflow".to_string());
+                    self.too_few_operands();
+                    return Ok(());
                 }
                 let achar = self.stack.pop().unwrap() as u8;
                 let bchar = self.stack.pop().unwrap() as u8;
@@ -608,6 +652,13 @@ impl<'a> CharstringInterp<'a> {
                     self.y = 0.0;
                     self.done = false;
                     self.execute_inner(&decrypted, depth + 1)?;
+                    if self.failed {
+                        // No outline, but the composite's own width.
+                        self.width_x = saved_width_x;
+                        self.width_y = saved_width_y;
+                        (self.lsb_x, self.lsb_y) = saved_lsb;
+                        return Ok(());
+                    }
                     let base_lsb = self.lsb_x;
                     self.done = false;
 
@@ -639,7 +690,8 @@ impl<'a> CharstringInterp<'a> {
                 // Sets sidebearing and width. Does NOT emit a MoveTo —
                 // the first real moveto in the glyph body will do that.
                 if self.stack.len() < 4 {
-                    return Err("sbw: stack underflow".to_string());
+                    self.too_few_operands();
+                    return Ok(());
                 }
                 let wy = self.stack.pop().unwrap();
                 let wx = self.stack.pop().unwrap();
@@ -660,7 +712,8 @@ impl<'a> CharstringInterp<'a> {
             12 => {
                 // div: num1 num2 → num1/num2
                 if self.stack.len() < 2 {
-                    return Err("div: stack underflow".to_string());
+                    self.too_few_operands();
+                    return Ok(());
                 }
                 let b = self.stack.pop().unwrap();
                 let a = self.stack.pop().unwrap();
@@ -673,13 +726,15 @@ impl<'a> CharstringInterp<'a> {
             16 => {
                 // callothersubr: args... n subr#
                 if self.stack.len() < 2 {
-                    return Err("callothersubr: stack underflow".to_string());
+                    self.too_few_operands();
+                    return Ok(());
                 }
                 let subr_num = self.stack.pop().unwrap() as i32;
                 let n_args = self.stack.pop().unwrap() as usize;
 
                 if self.stack.len() < n_args {
-                    return Err("callothersubr: not enough args".to_string());
+                    self.too_few_operands();
+                    return Ok(());
                 }
 
                 // Pop arguments from charstring stack
@@ -819,7 +874,8 @@ impl<'a> CharstringInterp<'a> {
             33 => {
                 // setcurrentpoint: x y
                 if self.stack.len() < 2 {
-                    return Err("setcurrentpoint: stack underflow".to_string());
+                    self.too_few_operands();
+                    return Ok(());
                 }
                 let y = self.stack.pop().unwrap();
                 let x = self.stack.pop().unwrap();
@@ -1026,5 +1082,75 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `hsbw 0 500`, then a box 400 wide from the origin: the box's
+    /// segments with `bad` spliced in after its first edge.
+    fn box_with(bad: &[u8]) -> Vec<u8> {
+        let mut cs = vec![
+            0x8b, 0xf8, 0x88, 0x0d, 0x8b, 0x8b, 0x15, 0xf8, 0x24, 0x8b, 0x05,
+        ];
+        cs.extend_from_slice(bad);
+        cs.extend_from_slice(&[0x8b, 0xf8, 0x24, 0x05, 0xfc, 0x24, 0x8b, 0x05, 0x09, 0x0e]);
+        cs
+    }
+
+    fn lines(result: &CharstringResult) -> usize {
+        result
+            .path
+            .segments
+            .iter()
+            .filter(|s| matches!(s, PathSegment::LineTo(..)))
+            .count()
+    }
+
+    #[test]
+    fn an_operator_with_too_few_operands_is_ignored() {
+        // `rlineto` with none, `rlineto` with one (dropped, not left for the
+        // next operator), and `rrcurveto` with two.
+        for bad in [&[0x05][..], &[0xf8, 0x24, 0x05], &[0x8b, 0x8b, 0x08]] {
+            let result = execute_charstring(&box_with(bad), &[], usize::MAX, false).unwrap();
+            assert_eq!(lines(&result), 3, "{bad:02x?}");
+            assert_eq!(result.width_x, 500.0);
+        }
+    }
+
+    #[test]
+    fn a_missing_subroutine_leaves_the_width_and_no_outline() {
+        // `callsubr 5` with no subroutines, and `callsubr -1` with one: a
+        // negative index was cast to 0 and ran subroutine 0, which drew
+        // stray marks in a pdftops conversion in the corpus.
+        let subrs = [vec![0x0b]];
+        for (bad, subrs) in [(&[0x90, 0x0a][..], &[][..]), (&[0x8a, 0x0a], &subrs[..])] {
+            let result = execute_charstring(&box_with(bad), subrs, usize::MAX, false).unwrap();
+            assert!(result.path.is_empty(), "{bad:02x?}");
+            assert_eq!(result.width_x, 500.0);
+        }
+    }
+
+    #[test]
+    fn a_seac_whose_base_fails_keeps_the_composite_width() {
+        // `hsbw 0 600`, then `seac 0 0 0 65 66`: base A calls a subroutine
+        // there is none of.
+        let composite = [
+            0x8b, 0xf8, 0xec, 0x0d, 0x8b, 0x8b, 0x8b, 0xcc, 0xcd, 0x0c, 0x06,
+        ];
+        let lookup = |name: &str| match name {
+            "A" => Some(vec![0x8b, 0xf8, 0x88, 0x0d, 0x90, 0x0a, 0x0e]),
+            "B" => Some(box_with(&[])),
+            _ => None,
+        };
+        let result =
+            execute_charstring_ex(&composite, &[], usize::MAX, false, Some(&lookup)).unwrap();
+        assert!(result.path.is_empty());
+        assert_eq!(result.width_x, 600.0);
+    }
+
+    #[test]
+    fn a_runaway_glyph_is_still_an_error() {
+        // Subroutine 0 calls itself.
+        let subrs = vec![vec![0x8b, 0x0a]];
+        let cs = [0x8b, 0xf8, 0x88, 0x0d, 0x8b, 0x0a, 0x0e];
+        assert!(execute_charstring(&cs, &subrs, usize::MAX, false).is_err());
     }
 }
