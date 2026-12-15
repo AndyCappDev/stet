@@ -1905,9 +1905,17 @@ fn run_file_jobs(
                             eprintln!("Job {} completed (quit): {}", job_idx + 1, display_name);
                         }
                     }
-                    _ => {
+                    // The PostScript error handler has already reported
+                    // the error that stopped the job.
+                    stet_core::error::PsError::Stop => {
                         failed_jobs += 1;
                         eprintln!("Job {} FAILED: {}", job_idx + 1, display_name);
+                    }
+                    // An error that bypassed the handler, such as a
+                    // `--timeout`, has not been reported: name it here.
+                    other => {
+                        failed_jobs += 1;
+                        eprintln!("Job {} FAILED ({}): {}", job_idx + 1, other, display_name);
                     }
                 }
             }

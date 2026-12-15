@@ -62,7 +62,9 @@ fn a_postscript_error_exits_one() {
     let bad = TempFile::new("bad.ps", BAD);
     let output = run(&[], &[&bad]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
-    assert!(stderr(&output).contains("Job 1 FAILED"));
+    // The error handler has named the error already, so the summary line
+    // does not repeat it.
+    assert!(stderr(&output).contains("Job 1 FAILED: "));
     assert!(stderr(&output).contains("Processed 1 job, 1 failed"));
 }
 
@@ -84,6 +86,13 @@ fn a_timeout_exits_one() {
     let endless = TempFile::new("loop.ps", b"%!PS\n{ } loop\n");
     let output = run(&["--timeout", "1"], &[&endless]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    // The handler never runs for a timeout, so this line is the only
+    // place that says why the job failed.
+    assert!(
+        stderr(&output).contains("Job 1 FAILED (timeout)"),
+        "{}",
+        stderr(&output)
+    );
 }
 
 #[test]

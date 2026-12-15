@@ -50,6 +50,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The CLI says why a job failed when the PostScript error handler
+  could not.** A job stopped by `--timeout` printed only `Job N FAILED`;
+  it now prints `Job N FAILED (timeout)`. The same holds for any other
+  error that bypasses the handler. Errors the handler reports are
+  unchanged.
 - **An overflow of the operand, dictionary or execution stack can be
   caught by `stopped`**, like any other error. It ended the job, without
   an error message, since the error handler had no room to run. As the
