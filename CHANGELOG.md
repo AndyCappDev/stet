@@ -50,6 +50,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An overflow of the operand, dictionary or execution stack can be
+  caught by `stopped`**, like any other error. It ended the job, without
+  an error message, since the error handler had no room to run. As the
+  PLRM has it, `stackoverflow` now leaves an array of the operand stack's
+  contents in its place, and `dictstackoverflow` pushes an array of the
+  dictionary stack and resets it to `systemdict`, `globaldict` and
+  `userdict`. An execution stack overflow was reported as
+  `stackoverflow`, and an error with more than 20 dictionaries or 500
+  operands on the stacks raised a second error in the handler.
+- **`n copy` with fewer than `n` objects raises `stackunderflow`**, as in
+  Ghostscript, not `stackoverflow`. A `copy` with no room for its copies
+  leaves the stack as it was.
 - **What `==` prints reads back as the same object.** Backslashes and
   parentheses in a string were written as they are, so `(x\\y\(z\))` came
   out as `(x\y(z))`. Lines were broken inside long strings and after the `/`

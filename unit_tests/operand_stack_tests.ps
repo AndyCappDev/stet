@@ -77,7 +77,7 @@ userdict /$unittest known not {(unit_tests/unittest.ps) run} if
     % copy error tests
     /copy [/stackunderflow] assert
     null /copy [null /typecheck] assert
-    (a) (b) 3 /copy [(a) (b) 3 /stackoverflow] assert
+    (a) (b) 3 /copy [(a) (b) 3 /stackunderflow] assert
     (a) (b) -3 /copy [(a) (b) -3 /rangecheck] assert
     (abc) [123] /copy [(abc) [123] /typecheck] assert
     % eq compares packed arrays by identity (PLRM), so the operands expected back are the

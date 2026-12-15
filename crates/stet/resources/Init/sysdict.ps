@@ -295,12 +295,20 @@ false setglobal
         //$error exch /errorname exch put //$error exch /command exch put
         //$error /newerror true put //$error /errorname get /VMerror ne
         {
-            % save snapshots of the operand, execution, and dictionary stacks
-            //$error /ostackarry get null eq
-            {
-                //$error /estackarray 250 array put
-                //$error /ostackarry 500 array put
-                //$error /dstackarray 20 array put
+            % save snapshots of the operand, execution, and dictionary stacks,
+            % in arrays kept from one error to the next, made longer when a
+            % stack is deeper than they are long
+            count //$error /ostackarry get dup null eq {pop -1} {length} ifelse
+            gt {
+                //$error /ostackarry count 2 sub 500 max array put
+            } if
+            countexecstack //$error /estackarray get dup null eq {pop -1} {length} ifelse
+            gt {
+                //$error /estackarray countexecstack 250 max array put
+            } if
+            countdictstack //$error /dstackarray get dup null eq {pop -1} {length} ifelse
+            gt {
+                //$error /dstackarray countdictstack 20 max array put
             } if
             count //$error /ostackarry get exch 0 exch getinterval
             astore //$error exch /ostack exch put
@@ -394,6 +402,8 @@ false setglobal
     /newerror false def
     /doclose false def
     /ostackarry null def
+    /estackarray null def
+    /dstackarray null def
     /.savedglobal false def     % VM allocation mode to restore when .error returns
     % [key value] for the request setpagedevice could not satisfy (PLRM 3.11);
     % handleerror sets it back to null.

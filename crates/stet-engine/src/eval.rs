@@ -175,7 +175,10 @@ fn unwind_to_stopped_bounded(ctx: &mut Context, min_depth: usize) -> Result<(), 
     while ctx.e_stack.len() > min_depth {
         if let Some(obj) = ctx.e_stack.try_pop() {
             match obj.value {
-                PsValue::Stopped => return Ok(()),
+                PsValue::Stopped => {
+                    ctx.e_stack.close_reserve_if_within();
+                    return Ok(());
+                }
                 PsValue::DictEnd(expected) => {
                     pop_dict_end(ctx, expected);
                 }
@@ -1033,6 +1036,43 @@ fn dispatch_error(ctx: &mut Context, error: &PsError) -> Result<(), PsError> {
         return Ok(());
     }
 
+    // The handler is PostScript and needs room on the stack that overflowed.
+    // PLRM: before invoking `stackoverflow` the interpreter replaces the
+    // operand stack with an array of its contents, and before invoking
+    // `dictstackoverflow` pushes an array of the dictionary stack and resets
+    // it to the permanent entries. For `execstackoverflow` the stack keeps
+    // what it has, to be unwound by the handler's `stop`, so it may grow a
+    // little past its limit until then.
+    match error {
+        PsError::StackOverflow => {
+            let items = ctx.o_stack.as_slice().to_vec();
+            ctx.o_stack.clear();
+            let len = items.len() as u32;
+            let array = stet_ops::vm_ops::alloc_array_from_in(ctx, &items, false);
+            ctx.o_stack.push(PsObject::array(array, len))?;
+        }
+        PsError::DictStackOverflow => {
+            let items: Vec<PsObject> = ctx.d_stack.iter().map(|&d| PsObject::dict(d)).collect();
+            ctx.d_stack.truncate(PERMANENT_DICTS);
+            ctx.invalidate_name_cache();
+            let len = items.len() as u32;
+            let array = stet_ops::vm_ops::alloc_array_from_in(ctx, &items, false);
+            ctx.o_stack.push(PsObject::array(array, len))?;
+        }
+        // Also raised when callbacks from operators nest too deeply, with
+        // the stack itself far from full. The handler cannot run if it has
+        // overflowed the reserve too.
+        PsError::ExecStackOverflow
+            if ctx.e_stack.len() >= ctx.e_stack.max_size()
+                && !ctx
+                    .e_stack
+                    .open_reserve(stet_core::stack::EXEC_STACK_RESERVE) =>
+        {
+            return Err(error.clone());
+        }
+        _ => {}
+    }
+
     let error_name = error.to_string();
     let error_name_id = ctx.names.intern(error_name.as_bytes());
     let error_key = DictKey::Name(error_name_id);
@@ -1067,13 +1107,19 @@ fn dispatch_error(ctx: &mut Context, error: &PsError) -> Result<(), PsError> {
     Ok(())
 }
 
+/// systemdict, globaldict and userdict, which `end` cannot remove.
+const PERMANENT_DICTS: usize = 3;
+
 /// Unwind execution stack to the nearest `Stopped` marker.
 /// DictEnd markers encountered during unwinding conditionally pop the dict
 /// stack (only if the expected dict is still on top).
 fn unwind_to_stopped(ctx: &mut Context) -> Result<(), PsError> {
     while let Some(obj) = ctx.e_stack.try_pop() {
         match obj.value {
-            PsValue::Stopped => return Ok(()),
+            PsValue::Stopped => {
+                ctx.e_stack.close_reserve_if_within();
+                return Ok(());
+            }
             PsValue::DictEnd(expected) => {
                 pop_dict_end(ctx, expected);
             }

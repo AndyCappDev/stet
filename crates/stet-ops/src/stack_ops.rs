@@ -52,7 +52,14 @@ pub fn op_copy(ctx: &mut Context) -> Result<(), PsError> {
                 return Err(PsError::RangeCheck);
             }
             let n = n as usize;
+            // Fewer than n objects below the count (PLRM: stackunderflow,
+            // as in Ghostscript).
             if ctx.o_stack.len() < n + 1 {
+                return Err(PsError::StackUnderflow);
+            }
+            // Check room for the copies before taking the count, so that
+            // an overflow leaves the stack as it was.
+            if ctx.o_stack.len() - 1 + n > ctx.o_stack.max_size() {
                 return Err(PsError::StackOverflow);
             }
             ctx.o_stack.pop()?; // remove the count
@@ -246,6 +253,23 @@ mod tests {
         assert_eq!(ctx.o_stack.len(), 5);
         assert_eq!(ctx.o_stack.peek(0).unwrap().as_i32(), Some(3));
         assert_eq!(ctx.o_stack.peek(1).unwrap().as_i32(), Some(2));
+    }
+
+    /// Too few objects is `stackunderflow`; too many copies for the stack is
+    /// `stackoverflow`, with the stack left as it was.
+    #[test]
+    fn test_copy_errors() {
+        let mut ctx = test_ctx();
+        ctx.o_stack.push(PsObject::int(1)).unwrap();
+        ctx.o_stack.push(PsObject::int(2)).unwrap();
+        assert_eq!(op_copy(&mut ctx), Err(PsError::StackUnderflow));
+        assert_eq!(ctx.o_stack.len(), 2);
+
+        ctx.o_stack.set_max_size(3);
+        ctx.o_stack.push(PsObject::int(2)).unwrap();
+        assert_eq!(op_copy(&mut ctx), Err(PsError::StackOverflow));
+        assert_eq!(ctx.o_stack.len(), 3);
+        assert_eq!(ctx.o_stack.peek(0).unwrap().as_i32(), Some(2));
     }
 
     #[test]

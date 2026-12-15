@@ -11,21 +11,41 @@ use crate::object::PsObject;
 pub struct Stack {
     data: Vec<PsObject>,
     max_size: usize,
+    /// The depth a push may reach: `max_size`, or more while the reserve is
+    /// open.
+    limit: usize,
+    /// The error a push past the limit raises.
+    overflow: PsError,
 }
 
+/// How far past its limit the execution stack may grow while the error
+/// handler for its overflow runs. The handler is itself PostScript and needs
+/// the execution stack to run; it takes about a dozen entries.
+pub const EXEC_STACK_RESERVE: usize = 50;
+
 impl Stack {
+    /// A stack of at most `max_size` objects, which raises `stackoverflow`
+    /// when a push would exceed it.
     pub fn new(max_size: usize) -> Self {
+        Self::with_overflow(max_size, PsError::StackOverflow)
+    }
+
+    /// A stack of at most `max_size` objects, which raises `overflow` when a
+    /// push would exceed it.
+    pub fn with_overflow(max_size: usize, overflow: PsError) -> Self {
         Self {
             data: Vec::with_capacity(max_size.min(256)),
             max_size,
+            limit: max_size,
+            overflow,
         }
     }
 
-    /// Push an object, returning `StackOverflow` if full.
+    /// Push an object, returning the stack's overflow error if full.
     #[inline]
     pub fn push(&mut self, obj: PsObject) -> Result<(), PsError> {
-        if self.data.len() >= self.max_size {
-            return Err(PsError::StackOverflow);
+        if self.data.len() >= self.limit {
+            return Err(self.overflow.clone());
         }
         self.data.push(obj);
         Ok(())
@@ -36,8 +56,8 @@ impl Stack {
     /// Used by the ExecArray inner loop to insert a continuation cursor
     /// below items that an operator just pushed to e_stack.
     pub fn insert_at(&mut self, index: usize, obj: PsObject) -> Result<(), PsError> {
-        if self.data.len() >= self.max_size {
-            return Err(PsError::StackOverflow);
+        if self.data.len() >= self.limit {
+            return Err(self.overflow.clone());
         }
         self.data.insert(index, obj);
         Ok(())
@@ -85,11 +105,31 @@ impl Stack {
 
     pub fn clear(&mut self) {
         self.data.clear();
+        self.limit = self.max_size;
     }
 
     /// Update the maximum stack size.
     pub fn set_max_size(&mut self, max_size: usize) {
         self.max_size = max_size;
+        self.limit = max_size;
+    }
+
+    /// Let the stack grow `extra` objects past its maximum, for the error
+    /// handler of its overflow to run in. Returns false, and changes
+    /// nothing, if the reserve is already open: the handler has used it up.
+    pub fn open_reserve(&mut self, extra: usize) -> bool {
+        if self.limit > self.max_size {
+            return false;
+        }
+        self.limit = self.max_size.saturating_add(extra);
+        true
+    }
+
+    /// Close the reserve once the stack is back within its maximum.
+    pub fn close_reserve_if_within(&mut self) {
+        if self.data.len() < self.max_size {
+            self.limit = self.max_size;
+        }
     }
 
     pub fn as_slice(&self) -> &[PsObject] {
@@ -102,6 +142,7 @@ impl Stack {
 
     pub fn truncate(&mut self, len: usize) {
         self.data.truncate(len);
+        self.close_reserve_if_within();
     }
 
     /// Swap the top two elements (for `exch`).
@@ -141,6 +182,24 @@ mod tests {
         s.push(PsObject::int(1)).unwrap();
         s.push(PsObject::int(2)).unwrap();
         assert_eq!(s.push(PsObject::int(3)), Err(PsError::StackOverflow));
+    }
+
+    #[test]
+    fn test_overflow_error_and_reserve() {
+        let mut s = Stack::with_overflow(2, PsError::ExecStackOverflow);
+        s.push(PsObject::int(1)).unwrap();
+        s.push(PsObject::int(2)).unwrap();
+        assert_eq!(s.push(PsObject::int(3)), Err(PsError::ExecStackOverflow));
+        assert!(s.open_reserve(1));
+        assert!(!s.open_reserve(1));
+        s.push(PsObject::int(3)).unwrap();
+        assert_eq!(s.push(PsObject::int(4)), Err(PsError::ExecStackOverflow));
+        // Still past the maximum: the reserve stays open.
+        s.pop().unwrap();
+        s.close_reserve_if_within();
+        s.push(PsObject::int(3)).unwrap();
+        s.truncate(1);
+        assert!(s.open_reserve(1));
     }
 
     #[test]

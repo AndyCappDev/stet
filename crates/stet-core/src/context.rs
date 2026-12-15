@@ -1457,7 +1457,7 @@ impl Context {
 
         Self {
             o_stack: Stack::new(500),
-            e_stack: Stack::new(250),
+            e_stack: Stack::with_overflow(250, PsError::ExecStackOverflow),
             d_stack,
             strings,
             arrays: DualArrayStore::new(),
