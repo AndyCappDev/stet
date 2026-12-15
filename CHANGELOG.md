@@ -50,6 +50,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **What `==` prints reads back as the same object.** Backslashes and
+  parentheses in a string were written as they are, so `(x\\y\(z\))` came
+  out as `(x\y(z))`. Lines were broken inside long strings and after the `/`
+  of a name, and a backspace character came before the closing bracket of
+  an array. A null is now `null`, a name may be longer than 256 characters,
+  and no space follows the object, as in Ghostscript. `==only` and `pstack`
+  do the same.
 - **PDF output keeps the glyphs `glyphshow` shows.** They were missing
   from every page that also had text from `show`, as were the glyphs a
   CMap picks by name in a base font. They are now text, which can be

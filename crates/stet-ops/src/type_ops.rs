@@ -481,6 +481,26 @@ pub fn op_wcheck(ctx: &mut Context) -> Result<(), PsError> {
     Ok(())
 }
 
+/// Write a string's bytes as a PostScript string literal, which reads back as
+/// the same string.
+fn write_string_literal(bytes: &[u8], out: &mut dyn Write) {
+    write!(out, "(").ok();
+    for &b in bytes {
+        match b {
+            b'(' | b')' | b'\\' => write!(out, "\\{}", b as char),
+            8 => write!(out, "\\b"),
+            b'\t' => write!(out, "\\t"),
+            b'\n' => write!(out, "\\n"),
+            12 => write!(out, "\\f"),
+            b'\r' => write!(out, "\\r"),
+            32..=126 => write!(out, "{}", b as char),
+            _ => write!(out, "\\{b:03o}"),
+        }
+        .ok();
+    }
+    write!(out, ")").ok();
+}
+
 /// Write the `=` representation of an object (for the `=` and `==` operators).
 pub fn write_obj_equal(ctx: &Context, obj: &PsObject, out: &mut dyn Write) {
     match obj.value {
@@ -509,10 +529,7 @@ pub fn write_obj_equal(ctx: &Context, obj: &PsObject, out: &mut dyn Write) {
             }
         }
         PsValue::String { entity, start, len } => {
-            let bytes = ctx.strings.get(entity, start, len);
-            write!(out, "(").ok();
-            out.write_all(bytes).ok();
-            write!(out, ")").ok();
+            write_string_literal(ctx.strings.get(entity, start, len), out);
         }
         PsValue::Array { entity, start, len } => {
             if obj.flags.is_executable() {

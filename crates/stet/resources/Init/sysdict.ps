@@ -70,8 +70,6 @@ false setglobal
     /serialnumber 42 def
     /languagelevel 3 def
 
-    /=controlcharsdict <<9(t)10(n)12(f)13(r)>> def
-
     % define the cleardictstack procedure
     /cleardictstack { %def
         { %loop
@@ -104,16 +102,6 @@ false setglobal
         =string cvs print flush
     } bind def
 
-    /pstack { %def
-        0 1 count 3 sub { % for
-            index ==
-        } for
-    } bind def
-
-    /ppstack { %def
-        (\n** Operand Stack **\n-----------------\n) print pstack (\n) print
-    } bind def
-
     /stack { %def
         0 1 count 3 sub { % for
             index =
@@ -123,98 +111,128 @@ false setglobal
     %% create the ==dict
     /==dict 50 dict def
 
+    % `==` and `==only` print an object as a program would write it, so that
+    % a number, name, string, or array of them reads back as the same object.
+    % A line is broken only between objects: white space inside a string
+    % would be part of the string, and after a `/` it would end the name.
     //==dict begin %% start ==dict definitions
+        % Everything these procedures look up by name is in this dictionary,
+        % which is on top of the dictionary stack while they run, so that a
+        % program's own /NL or /rmargin does not change them.
+        /rmargin 120 def
+        /buf 256 string def
+
+        % What each character is written as in a string
+        /charforms 256 array def
+        0 1 255 {
+            dup 32 lt 1 index 126 gt or {
+                % A control character is a backslash and three octal digits
+                4 string dup 0 (\\) putinterval
+                dup 1 3 index -6 bitshift 48 add put
+                dup 2 3 index -3 bitshift 7 and 48 add put
+                dup 3 3 index 7 and 48 add put
+            } {
+                1 string dup 0 3 index put
+            } ifelse
+            charforms 3 1 roll put
+        } for
+        charforms  8 (\\b) put
+        charforms  9 (\\t) put
+        charforms 10 (\\n) put
+        charforms 12 (\\f) put
+        charforms 13 (\\r) put
+        charforms 40 (\\\() put
+        charforms 41 (\\\)) put
+        charforms 92 (\\\\) put
+
         /typeprint {
             dup type exec
         } bind def
 
+        % string tprint -- : print it and count its characters
         /tprint {
-            dup length cp add rmargin gt
-            {
-                NL print ( ) print /cp 0 def
-            } if
-
             dup length cp add /cp exch def print
         } bind def
 
-        /cvsprint {
-            =string cvs tprint ( ) tprint
+        % n room -- : start a new line if n more characters do not fit
+        /room {
+            cp add rmargin gt cp 0 gt and {
+                (\n ) print /cp 1 def
+            } if
         } bind def
 
-        /booleantype {cvsprint} def
-        /dicttype {dictname (<<-) tprint =string cvs tprint (->> ) tprint} bind def
-        /filetype {pop (-filestream- ) tprint} bind def
-        /fonttype {pop (-fontid- ) tprint} bind def
-        /gstatetype {pop (-gstate- ) tprint} bind def
-        /integertype {cvsprint} def
-        /marktype {pop (-mark- ) tprint} bind def
-        /nametype {
-            dup xcheck not { %if
-                (/) tprint
-            } if
-            cvsprint
+        % string wprint -- : print it on one line
+        /wprint {
+            dup length room tprint
         } bind def
-        /nulltype {pop (-null- ) tprint} bind def
-        /operatortype {(--) tprint =string cvs tprint (-- ) tprint} bind def
-        /realtype {cvsprint} def
-        /savetype {pop (-savelevel- ) tprint} bind def
+
+        /cvsprint {
+            buf cvs wprint
+        } bind def
+
+        /booleantype //cvsprint def
+        /dicttype {
+            dictname buf cvs
+            dup length 6 add room (<<-) tprint tprint (->>) tprint
+        } bind def
+        /filetype {pop (-filestream-) wprint} bind def
+        /fonttype {pop (-fontid-) wprint} bind def
+        /gstatetype {pop (-gstate-) wprint} bind def
+        /integertype //cvsprint def
+        /marktype {pop (-mark-) wprint} bind def
+        /nametype {
+            dup xcheck exch
+            dup length dup buf length gt {string} {pop buf} ifelse cvs
+            exch {
+                wprint
+            } {
+                dup length 1 add room (/) tprint tprint
+            } ifelse
+        } bind def
+        /nulltype {pop (null) wprint} bind def
+        /operatortype {
+            buf cvs dup length 4 add room (--) tprint tprint (--) tprint
+        } bind def
+        /realtype //cvsprint def
+        /savetype {pop (-savelevel-) wprint} bind def
         /stringtype {
             dup rcheck
             {
+                cp 0 gt {
+                    2 1 index {
+                        //charforms exch get length add
+                    } forall room
+                } if
                 (\() tprint
                 {
-                    dup 32 lt 1 index 126 gt or {
-                        (\\) print
-                        //=controlcharsdict 1 index known {
-                            //=controlcharsdict exch get tprint
-                        } {
-                            dup -6 bitshift 7 and =char1 cvs tprint
-                            dup -3 bitshift 7 and =char1 cvs tprint
-                            7 and =char1 cvs tprint
-                        } ifelse
-                    }
-                    {
-                        =char1 dup 0 4 -1 roll put tprint
-                    } ifelse
-                }
-                forall
-                (\) ) tprint
+                    //charforms exch get tprint
+                } forall
+                (\)) tprint
             }
             {
-                pop (-string- ) tprint
+                pop (-string-) wprint
             } ifelse
+        } bind def
+        % array close elements -- : print the elements with a space between
+        % each two, and then the closing bracket
+        /elements {
+            exch true exch {
+                exch not {( ) tprint} if
+                typeprint false
+            } forall
+            pop tprint
         } bind def
         /arraytype {
             dup rcheck
             {
                 dup xcheck
-                {
-                    ({) tprint
-                    dup length 0 gt {
-                        {
-                            typeprint
-                        } forall
-                        (\b) tprint (} ) tprint
-                    } {
-                        (} ) tprint
-                        pop
-                    } ifelse
-                }
-                {
-                    ([) tprint
-                    dup length 0 gt {
-                        {
-                            typeprint
-                        } forall
-                        (\b] ) tprint
-                    } {
-                        (] ) tprint
-                        pop
-                    } ifelse
-                } ifelse
+                {({) wprint (})}
+                {([) wprint (])} ifelse
+                elements
             }
             {
-                pop (-packedarray- ) tprint
+                type /packedarraytype eq
+                {(-packedarray-)} {(-array-)} ifelse wprint
             } ifelse
         } bind def
         /packedarraytype //arraytype def
@@ -229,7 +247,7 @@ false setglobal
             handleerror
         }
         {
-            //==dict begin /cp 0 def typeprint NL print end
+            //==dict begin /cp 0 def typeprint (\n) print end
         } ifelse
     } bind def
     /==only { %def
@@ -244,11 +262,19 @@ false setglobal
         } ifelse
     } bind def
     /NL (\n) def
-    /rmargin 120 def
+
+    /pstack { %def
+        0 1 count 3 sub { % for
+            index //== exec
+        } for
+    } bind def
+
+    /ppstack { %def
+        (\n** Operand Stack **\n-----------------\n) print pstack (\n) print
+    } bind def
+
     %% junk string
     /=string 256 string def
-    %% 1 char long string for displaying strings
-    /=char1 1 string def
     %% another junk string
     /=fstring 256 string def
 
