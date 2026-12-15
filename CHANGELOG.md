@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] — 2026-12-15
+
 ### Added
 
 - **`stet-tiny-skia` paints can leave colour channels unwritten.**
@@ -47,8 +49,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now share one copy: a document whose pages repeat their images went
   from 187 MB to 22 MB, and one with an ICC profile on every image from
   73 MB to 13 MB.
+- **`stet-render`'s `PreparedDisplayList` is no longer `UnwindSafe` or
+  `RefUnwindSafe`.** It keeps the passes of a page that composites in
+  CMYK once the first render has split them, with the `IccCache` they
+  were converted with, and `IccCache` holds colour transforms behind
+  `Arc<dyn …>`, which are neither. Code that moves a prepared list into
+  `std::panic::catch_unwind` needs `AssertUnwindSafe`.
 
 ### Fixed
+
+- **`stet-render` from crates.io draws as stet's own builds do.** It
+  depends on `stet-tiny-skia`, our copy of the rasteriser, which was
+  last published as 0.11.4 in April. The copy's changes since then,
+  made in 0.8.7, never reached crates.io: a path that overlaps itself had
+  edges heavier than the shape's, an even-odd cut-out could leave a line
+  along the edge it shares with its shape, and pixmaps were drawn
+  through the slower general path. `stet-tiny-skia` 0.12.0 carries them,
+  with this release's blend fixes below. The prebuilt binaries and
+  builds from this repository always built the copy from source and
+  were unaffected.
 
 - **The CLI says why a job failed when the PostScript error handler
   could not.** A job stopped by `--timeout` printed only `Job N FAILED`;

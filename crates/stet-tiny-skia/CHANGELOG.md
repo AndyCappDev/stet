@@ -6,6 +6,29 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-15 (stet-tiny-skia)
+Changes made for stet, in its own release. stet's `CHANGELOG.md` has
+them in full.
+### Added
+- `Paint::write_mask` and `PixmapPaint::write_mask`: a colour channel
+  left out of the mask is not written. Code that builds either struct
+  field by field needs the new field or `..Default::default()`.
+### Fixed
+- Hue, Saturation, Color and Luminosity follow the PDF spec's
+  ClipColor: a channel pushed below zero pulls all three toward the
+  luminosity, where it was clamped alone.
+- Color Dodge, Hue and Saturation no longer paint black where a
+  colour's channel is rounded past its alpha.
+- Overlay and Hard Light no longer overflow a multiplication in a debug
+  build.
+- Where a path overlaps itself, or two edges of the same direction meet
+  within a pixel, the fill rule is applied to the spans of each sub-row,
+  so the edge is no heavier than the shape's, and an even-odd cut-out no
+  longer leaves a line along its shared edge.
+### Changed
+- `draw_pixmap` at whole-pixel offsets with `SourceOver` copies or
+  blends a row at a time, with the same pixels as before.
+
 ## [0.11.4] - 2024-02-04
 ### Fixed
 - `Path::compute_tight_bounds` calculation.

@@ -5,13 +5,16 @@
 # point at the fork, and there is no Cargo.toml.orig to regenerate from.
 # Do not treat it as generated output.
 #
-# Version 0.11.4 tracks upstream and is independent of the workspace version;
-# see the release notes in CLAUDE.md.
+# The version is independent of the workspace version. It started at
+# upstream's 0.11.4 and moves when this crate's own code changes: 0.12.0
+# added `write_mask` to `Paint` and `PixmapPaint`, and was the first
+# publish to carry the fork's changes since 0.11.4. See the release notes
+# in CLAUDE.md.
 
 [package]
 edition = "2018"
 name = "stet-tiny-skia"
-version = "0.11.4"
+version = "0.12.0"
 authors = ["Yevhenii Reizner <razrfalcon@gmail.com>"]
 description = "A tiny Skia subset ported to Rust."
 documentation = "https://docs.rs/tiny-skia/"
