@@ -24,6 +24,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   where `xshow`, and `stringwidth` and `charpath` in a CIDFont, left it
   out. `charpath` in a CIDFont with no glyph for a CID, not even CID 0,
   now moves by the font's `DW`, as `show` does, where it did not move.
+- **PDF output draws a CIDFont's malformed Type 1 glyphs as the page
+  render does.** A PostScript CIDFont with Type 1 charstrings is
+  embedded as CFF, and the conversion dropped any glyph it could not
+  run cleanly, so the PDF showed CID 0 in its place. It now converts the
+  same glyph the page draws: an operator short of operands, a reserved
+  operator, `div` by zero, a flex with too few points or a charstring
+  cut off mid-number no longer loses the glyph, and a call to a missing
+  subroutine keeps the glyph's width with no outline. A `seac` in a
+  CIDFont draws nothing, as in Ghostscript, where the PDF showed CID 0:
+  a `pdftops` conversion of a Source Han Sans document had a CID 0 mark
+  on every page. `setcurrentpoint` away from the current point now
+  continues the path from where it was, as Ghostscript and the page
+  render do, where the PDF started a new subpath.
 
 ## [0.13.0] — 2026-12-15
 

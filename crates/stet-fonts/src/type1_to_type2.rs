@@ -34,9 +34,20 @@
 //!
 //! What it drops: `dotsection` (superseded by hint replacement), the
 //! vertical components of `sbw`, and the counter control `hstem3`/`vstem3`
-//! imply (their three stems are kept as ordinary stems). `seac` is an
-//! error: it builds accented characters from StandardEncoding codes, which
-//! mean nothing in a CIDFont, and CIDFonts are what this conversion serves.
+//! imply (their three stems are kept as ordinary stems). `seac` draws
+//! nothing: it builds accented characters from StandardEncoding codes,
+//! which mean nothing in a CIDFont, and CIDFonts are what this conversion
+//! serves.
+//!
+//! A broken charstring converts to the glyph [`crate::charstring`] draws
+//! from it, so a font embedded in PDF output shows what the page render
+//! shows. An operator with too few operands is skipped, unknown operators
+//! are ignored, `div` by zero gives 0, `pop` with no OtherSubr result
+//! gives 0, a flex with too few points draws nothing, and a number or
+//! escape cut off by the end of the charstring ends it. A call to a
+//! subroutine the font does not have keeps the width but loses the outline.
+//! Only a charstring that runs past the interpreter's limits, or whose
+//! outline cannot be written in Type 2's number range, is an error.
 
 use crate::charstring::{MAX_CHARSTRING_BYTES, decrypt_charstring};
 use crate::geometry::Matrix;
@@ -160,15 +171,21 @@ pub fn convert_charstring_transformed(
         sby: 0.0,
         width: 0.0,
         need_move: true,
-        flex: None,
+        flex_active: false,
+        flex_points: Vec::new(),
         hints: Vec::new(),
         hints_changed: false,
         groups: Vec::new(),
         cmds: Vec::new(),
         bytes_run: 0,
+        failed: false,
     };
     interp.charge(charstring.len())?;
     interp.run(&decrypt_charstring(charstring, len_iv), 0)?;
+    if interp.failed {
+        interp.groups.clear();
+        interp.cmds.clear();
+    }
 
     let identity = [matrix.a, matrix.b, matrix.c, matrix.d, matrix.tx, matrix.ty]
         == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -285,8 +302,10 @@ struct Interp<'a> {
     width: f64,
     /// No subpath is open: after `hsbw` and after `closepath`.
     need_move: bool,
-    /// Points collected by OtherSubr 2 between OtherSubrs 1 and 0.
-    flex: Option<Vec<Pt>>,
+    /// Between OtherSubrs 1 and 0, where movetos only locate flex points.
+    flex_active: bool,
+    /// Points collected by OtherSubr 2 since OtherSubr 1.
+    flex_points: Vec<Pt>,
     /// The stems now in force.
     hints: Vec<Stem>,
     /// `hints` differs from the last group committed to `groups`.
@@ -296,6 +315,9 @@ struct Interp<'a> {
     /// Bytes of charstring run so far, each subroutine counted every time
     /// it is called: see [`MAX_CHARSTRING_BYTES`].
     bytes_run: usize,
+    /// The glyph called a subroutine the font does not have: it keeps its
+    /// width and loses its outline.
+    failed: bool,
 }
 
 impl Interp<'_> {
@@ -324,8 +346,11 @@ impl Interp<'_> {
                     Flow::Next
                 }
                 247..=254 => {
-                    let w = f64::from(*data.get(pos).ok_or("Type 1: truncated number")?);
+                    // A number cut off by the end ends this charstring or
+                    // subroutine, as it does when the glyph is drawn.
+                    let Some(&w) = data.get(pos) else { break };
                     pos += 1;
+                    let w = f64::from(w);
                     self.stack.push(if b <= 250 {
                         (f64::from(b) - 247.0) * 256.0 + w + 108.0
                     } else {
@@ -334,16 +359,18 @@ impl Interp<'_> {
                     Flow::Next
                 }
                 255 => {
-                    let bytes = data.get(pos..pos + 4).ok_or("Type 1: truncated number")?;
+                    let Some(bytes) = data.get(pos..pos + 4) else {
+                        break;
+                    };
                     pos += 4;
                     let v = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
                     self.stack.push(f64::from(v));
                     Flow::Next
                 }
                 12 => {
-                    let op = *data.get(pos).ok_or("Type 1: truncated escape")?;
+                    let Some(&op) = data.get(pos) else { break };
                     pos += 1;
-                    self.escape(op)?;
+                    self.escape(op);
                     Flow::Next
                 }
                 _ => self.op(b, depth)?,
@@ -358,49 +385,56 @@ impl Interp<'_> {
     }
 
     /// Take an operator's `N` operands from the top of the stack, and
-    /// clear it.
-    fn args<const N: usize>(&mut self, name: &str) -> Result<[f64; N], String> {
-        let start = self
-            .stack
-            .len()
-            .checked_sub(N)
-            .ok_or_else(|| format!("Type 1: {name}: stack underflow"))?;
+    /// clear it. With fewer than `N` there, the operator is skipped and
+    /// the stack cleared: `None`.
+    fn args<const N: usize>(&mut self) -> Option<[f64; N]> {
+        let Some(start) = self.stack.len().checked_sub(N) else {
+            self.stack.clear();
+            return None;
+        };
         let mut out = [0.0; N];
         out.copy_from_slice(&self.stack[start..]);
         self.stack.clear();
-        Ok(out)
+        Some(out)
     }
 
     /// Execute a one-byte operator.
     fn op(&mut self, op: u8, depth: usize) -> Result<Flow, String> {
         match op {
             1 => {
-                let [y, dy] = self.args("hstem")?;
-                self.stem(true, self.sby + y, dy);
+                if let Some([y, dy]) = self.args() {
+                    self.stem(true, self.sby + y, dy);
+                }
             }
             3 => {
-                let [x, dx] = self.args("vstem")?;
-                self.stem(false, self.sbx + x, dx);
+                if let Some([x, dx]) = self.args() {
+                    self.stem(false, self.sbx + x, dx);
+                }
             }
             4 => {
-                let [dy] = self.args("vmoveto")?;
-                self.rmoveto(0.0, dy);
+                if let Some([dy]) = self.args() {
+                    self.rmoveto(0.0, dy);
+                }
             }
             5 => {
-                let [dx, dy] = self.args("rlineto")?;
-                self.line(dx, dy);
+                if let Some([dx, dy]) = self.args() {
+                    self.line(dx, dy);
+                }
             }
             6 => {
-                let [dx] = self.args("hlineto")?;
-                self.line(dx, 0.0);
+                if let Some([dx]) = self.args() {
+                    self.line(dx, 0.0);
+                }
             }
             7 => {
-                let [dy] = self.args("vlineto")?;
-                self.line(0.0, dy);
+                if let Some([dy]) = self.args() {
+                    self.line(0.0, dy);
+                }
             }
             8 => {
-                let [a, b, c, d, e, f] = self.args("rrcurveto")?;
-                self.curve(a, b, c, d, e, f);
+                if let Some([a, b, c, d, e, f]) = self.args() {
+                    self.curve(a, b, c, d, e, f);
+                }
             }
             9 => {
                 // closepath: Type 1 keeps the current point (§6.4).
@@ -408,147 +442,151 @@ impl Interp<'_> {
                 self.need_move = true;
             }
             10 => {
-                let idx = self
-                    .stack
-                    .pop()
-                    .ok_or("Type 1: callsubr: stack underflow")?;
-                let subr = (idx >= 0.0)
-                    .then(|| self.subrs.get(idx as usize))
-                    .flatten()
-                    .ok_or_else(|| format!("Type 1: callsubr: no subr {idx}"))?;
+                let Some(idx) = self.stack.pop() else {
+                    return Ok(Flow::Next);
+                };
+                let Some(subr) = (idx >= 0.0).then(|| self.subrs.get(idx as usize)).flatten()
+                else {
+                    self.failed = true;
+                    return Ok(Flow::End);
+                };
                 self.charge(subr.len())?;
                 let subr = decrypt_charstring(subr, self.len_iv);
                 return self.run(&subr, depth + 1);
             }
             11 => return Ok(Flow::Return),
             13 => {
-                let [sbx, wx] = self.args("hsbw")?;
-                self.side_bearing(sbx, 0.0, wx);
+                if let Some([sbx, wx]) = self.args() {
+                    self.side_bearing(sbx, 0.0, wx);
+                }
             }
             14 => {
                 self.stack.clear();
                 return Ok(Flow::End);
             }
             21 => {
-                let [dx, dy] = self.args("rmoveto")?;
-                self.rmoveto(dx, dy);
+                if let Some([dx, dy]) = self.args() {
+                    self.rmoveto(dx, dy);
+                }
             }
             22 => {
-                let [dx] = self.args("hmoveto")?;
-                self.rmoveto(dx, 0.0);
+                if let Some([dx]) = self.args() {
+                    self.rmoveto(dx, 0.0);
+                }
             }
             30 => {
-                let [dy1, dx2, dy2, dx3] = self.args("vhcurveto")?;
-                self.curve(0.0, dy1, dx2, dy2, dx3, 0.0);
+                if let Some([dy1, dx2, dy2, dx3]) = self.args() {
+                    self.curve(0.0, dy1, dx2, dy2, dx3, 0.0);
+                }
             }
             31 => {
-                let [dx1, dx2, dy2, dy3] = self.args("hvcurveto")?;
-                self.curve(dx1, 0.0, dx2, dy2, 0.0, dy3);
+                if let Some([dx1, dx2, dy2, dy3]) = self.args() {
+                    self.curve(dx1, 0.0, dx2, dy2, 0.0, dy3);
+                }
             }
-            _ => return Err(format!("Type 1: unknown operator {op}")),
+            // Reserved: ignored, as when the glyph is drawn.
+            _ => {}
         }
         Ok(Flow::Next)
     }
 
     /// Execute a two-byte operator `12 op`.
-    fn escape(&mut self, op: u8) -> Result<(), String> {
+    fn escape(&mut self, op: u8) {
         match op {
             // dotsection
             0 => self.stack.clear(),
             1 => {
-                let [x0, dx0, x1, dx1, x2, dx2] = self.args("vstem3")?;
-                for (x, dx) in [(x0, dx0), (x1, dx1), (x2, dx2)] {
-                    self.stem(false, self.sbx + x, dx);
-                }
-            }
-            2 => {
-                let [y0, dy0, y1, dy1, y2, dy2] = self.args("hstem3")?;
-                for (y, dy) in [(y0, dy0), (y1, dy1), (y2, dy2)] {
-                    self.stem(true, self.sby + y, dy);
-                }
-            }
-            6 => return Err("Type 1: seac has no meaning in a CIDFont".into()),
-            7 => {
-                let [sbx, sby, wx, _wy] = self.args("sbw")?;
-                self.side_bearing(sbx, sby, wx);
-            }
-            12 => {
-                // div leaves its result on the stack.
-                let b = self.stack.pop().ok_or("Type 1: div: stack underflow")?;
-                let a = self.stack.pop().ok_or("Type 1: div: stack underflow")?;
-                if b == 0.0 {
-                    return Err("Type 1: div by zero".into());
-                }
-                self.stack.push(a / b);
-            }
-            16 => self.call_other_subr()?,
-            17 => {
-                let v = self
-                    .ps_stack
-                    .pop()
-                    .ok_or("Type 1: pop with no OtherSubr result")?;
-                self.stack.push(v);
-            }
-            33 => {
-                let [x, y] = self.args("setcurrentpoint")?;
-                // After flex this is where OtherSubr 0 already left the
-                // current point. Anywhere else it moves the point without
-                // drawing, which Type 2 can only express as a moveto.
-                if (x, y) != (self.x, self.y) {
-                    self.x = x;
-                    self.y = y;
-                    if !self.need_move && self.flex.is_none() {
-                        self.push(Cmd::Move((x, y)));
+                if let Some([x0, dx0, x1, dx1, x2, dx2]) = self.args() {
+                    for (x, dx) in [(x0, dx0), (x1, dx1), (x2, dx2)] {
+                        self.stem(false, self.sbx + x, dx);
                     }
                 }
             }
-            _ => return Err(format!("Type 1: unknown operator 12 {op}")),
+            2 => {
+                if let Some([y0, dy0, y1, dy1, y2, dy2]) = self.args() {
+                    for (y, dy) in [(y0, dy0), (y1, dy1), (y2, dy2)] {
+                        self.stem(true, self.sby + y, dy);
+                    }
+                }
+            }
+            // seac: its operands name StandardEncoding codes, which find no
+            // glyphs in a CIDFont, so it draws nothing.
+            6 => {
+                let _: Option<[f64; 5]> = self.args();
+            }
+            7 => {
+                if let Some([sbx, sby, wx, _wy]) = self.args() {
+                    self.side_bearing(sbx, sby, wx);
+                }
+            }
+            12 => {
+                // div leaves its result on the stack.
+                if self.stack.len() < 2 {
+                    self.stack.clear();
+                    return;
+                }
+                let b = self.stack.pop().unwrap_or(0.0);
+                let a = self.stack.pop().unwrap_or(0.0);
+                self.stack.push(if b == 0.0 { 0.0 } else { a / b });
+            }
+            16 => self.call_other_subr(),
+            17 => {
+                let v = self.ps_stack.pop().unwrap_or(0.0);
+                self.stack.push(v);
+            }
+            33 => {
+                // Moves the current point without a moveto. After flex it
+                // is where OtherSubr 0 already left it. Anywhere else the
+                // next line or curve starts from the end of the path so
+                // far, as Ghostscript and the page render draw it: Type 2
+                // deltas are taken from where the Type 2 interpreter is, so
+                // only the point tracked here moves.
+                if let Some([x, y]) = self.args() {
+                    (self.x, self.y) = (x, y);
+                }
+            }
+            // Reserved: ignored, as when the glyph is drawn.
+            _ => {}
         }
-        Ok(())
     }
 
     /// `arg1 … argn n othersubr# callothersubr` ("Adobe Type 1 Font
     /// Format" chapter 8). Results go to the PostScript stack for `pop`.
-    fn call_other_subr(&mut self) -> Result<(), String> {
-        let num = self
-            .stack
-            .pop()
-            .ok_or("Type 1: callothersubr: stack underflow")?;
-        let n = self
-            .stack
-            .pop()
-            .ok_or("Type 1: callothersubr: stack underflow")?;
-        let start = (n >= 0.0)
-            .then(|| self.stack.len().checked_sub(n as usize))
-            .flatten()
-            .ok_or("Type 1: callothersubr: stack underflow")?;
+    fn call_other_subr(&mut self) {
+        let (Some(num), Some(n)) = (self.stack.pop(), self.stack.pop()) else {
+            self.stack.clear();
+            return;
+        };
+        // A negative count takes no arguments.
+        let Some(start) = self.stack.len().checked_sub(n.max(0.0) as usize) else {
+            self.stack.clear();
+            return;
+        };
         let args = self.stack.split_off(start);
 
         match num as i64 {
             // End flex: args are the flex height and the final point; the
             // PostScript procedure leaves that point for `pop pop
-            // setcurrentpoint`.
+            // setcurrentpoint`. With fewer than seven points collected
+            // there is no flex to draw.
             0 => {
-                let points = self.flex.take().ok_or("Type 1: flex end without start")?;
+                self.flex_active = false;
+                let points = std::mem::take(&mut self.flex_points);
                 // The first point collected is the reference point, used
                 // only by Type 1 interpreters.
-                let [_, p1, p2, p3, p4, p5, p6] = points[..] else {
-                    return Err(format!("Type 1: flex with {} points", points.len()));
-                };
-                let depth = args.first().copied().unwrap_or(50.0);
-                self.push(Cmd::Flex([p1, p2, p3, p4, p5, p6], depth));
-                (self.x, self.y) = p6;
-                self.ps_stack.push(p6.1);
-                self.ps_stack.push(p6.0);
+                if let [_, p1, p2, p3, p4, p5, p6, ..] = points[..] {
+                    let depth = args.first().copied().unwrap_or(50.0);
+                    self.push(Cmd::Flex([p1, p2, p3, p4, p5, p6], depth));
+                    (self.x, self.y) = p6;
+                }
+                self.ps_stack.push(self.y);
+                self.ps_stack.push(self.x);
             }
-            1 => self.flex = Some(Vec::with_capacity(7)),
-            2 => {
-                let points = self
-                    .flex
-                    .as_mut()
-                    .ok_or("Type 1: flex point without start")?;
-                points.push((self.x, self.y));
+            1 => {
+                self.flex_active = true;
+                self.flex_points.clear();
             }
+            2 => self.flex_points.push((self.x, self.y)),
             // Hint replacement: the new stems follow, from the subr whose
             // number `pop` hands to `callsubr`.
             3 => {
@@ -560,7 +598,6 @@ impl Interp<'_> {
             // the next argument, arg1 first.
             _ => self.ps_stack.extend(args.iter().rev()),
         }
-        Ok(())
     }
 
     fn side_bearing(&mut self, sbx: f64, sby: f64, wx: f64) {
@@ -585,7 +622,7 @@ impl Interp<'_> {
         self.x += dx;
         self.y += dy;
         // Inside flex, movetos only locate the points OtherSubr 2 collects.
-        if self.flex.is_none() {
+        if !self.flex_active {
             self.push(Cmd::Move((self.x, self.y)));
             self.need_move = false;
         }
@@ -909,15 +946,20 @@ mod tests {
     /// Run the conversion and the Type 1 original, and check that the Type 2
     /// result draws the same outline with the same width.
     fn same_outline(t1: &[u8], subrs: &[Vec<u8>]) -> Type2Glyph {
+        same_outline_of(t1, subrs, "")
+    }
+
+    /// [`same_outline`], naming the case `what` on failure.
+    fn same_outline_of(t1: &[u8], subrs: &[Vec<u8>], what: &str) -> Type2Glyph {
         let glyph = convert_charstring(t1, subrs, usize::MAX).unwrap();
         let original = execute_charstring(t1, subrs, usize::MAX, false).unwrap();
         let cs = glyph.charstring(0.0, 0.0).unwrap();
         let converted = execute_type2_charstring(&cs, &[], &[], 0.0, 0.0, false).unwrap();
-        assert_eq!(converted.width_x, original.width_x);
+        assert_eq!(converted.width_x, original.width_x, "{what}");
         assert_eq!(
             normalise(&converted.path),
             normalise(&original.path),
-            "\nconverted {cs:?}"
+            "{what}\nconverted {cs:?}"
         );
         glyph
     }
@@ -1303,15 +1345,80 @@ mod tests {
     }
 
     #[test]
-    fn seac_and_bad_programs_are_errors() {
-        let seac = t1(&[0, 500, HSBW, 0, 0, 0, 65, 194, -1206]);
-        assert!(convert_charstring(&seac, &[], usize::MAX).is_err());
-        let missing_subr = t1(&[0, 500, HSBW, 9, CALLSUBR, ENDCHAR]);
-        assert!(convert_charstring(&missing_subr, &[], usize::MAX).is_err());
+    fn broken_programs_convert_to_what_the_renderer_draws() {
+        /// A square drawn after `bad`, then a line that `bad` may disturb.
+        fn glyph(bad: &[i32]) -> Vec<u8> {
+            let mut parts = vec![0, 500, HSBW, 10, 10, RMOVETO];
+            parts.extend(bad);
+            parts.extend([100, 0, RLINETO, 0, 100, RLINETO, CLOSEPATH, ENDCHAR]);
+            t1(&parts)
+        }
+        const RESERVED: i32 = -1015;
+        const RESERVED_ESCAPE: i32 = -1220;
+        const SEAC: i32 = -1206;
+        let subrs = [t1(&[RETURN])];
+        for (what, bad) in [
+            ("too few operands", vec![5, RLINETO]),
+            ("too few for callsubr", vec![CALLSUBR]),
+            ("too few for div", vec![1, DIV]),
+            ("div by zero", vec![100, 0, DIV, 0, RLINETO]),
+            ("pop with no result", vec![POP, POP, RLINETO]),
+            ("reserved operator", vec![RESERVED]),
+            ("reserved escape", vec![RESERVED_ESCAPE]),
+            ("seac", vec![0, 0, 0, 65, 194, SEAC]),
+            ("too few for callothersubr", vec![5, CALLOTHERSUBR]),
+            ("too few OtherSubr arguments", vec![1, 4, 99, CALLOTHERSUBR]),
+            ("negative OtherSubr count", vec![-2, 99, CALLOTHERSUBR]),
+            (
+                "flex end with no start",
+                vec![50, 3, 0, CALLOTHERSUBR, POP, POP, SETCURRENTPOINT],
+            ),
+            (
+                "flex with too few points",
+                vec![
+                    0,
+                    1,
+                    CALLOTHERSUBR,
+                    0,
+                    2,
+                    CALLOTHERSUBR,
+                    50,
+                    3,
+                    0,
+                    CALLOTHERSUBR,
+                    POP,
+                    POP,
+                ],
+            ),
+            ("missing subroutine", vec![9, CALLSUBR]),
+            ("negative subroutine", vec![-1, CALLSUBR]),
+        ] {
+            let glyph = same_outline_of(&glyph(&bad), &subrs, what);
+            assert_eq!(glyph.width, 500.0, "{what}");
+        }
+
+        // A number or escape cut off by the end of the charstring ends it.
+        for cut in [&[247][..], &[255, 0, 0], &[12]] {
+            let mut cs = t1(&[0, 500, HSBW, 10, 10, RMOVETO, 100, 0, RLINETO]);
+            cs.extend(cut);
+            same_outline_of(&cs, &[], "cut off");
+        }
+    }
+
+    #[test]
+    fn a_missing_subroutine_keeps_the_width_and_no_outline() {
+        let cs = t1(&[
+            0, 500, HSBW, 0, 0, HSTEM, 0, 0, RMOVETO, 9, CALLSUBR, ENDCHAR,
+        ]);
+        let glyph = convert_charstring(&cs, &[], usize::MAX).unwrap();
+        assert_eq!(glyph.width, 500.0);
+        assert_eq!(ops(&glyph.program), [u16::from(T2_ENDCHAR)]);
+    }
+
+    #[test]
+    fn a_runaway_program_is_still_an_error() {
         let recursive = vec![t1(&[0, CALLSUBR, RETURN])];
         assert!(convert_charstring(&t1(&[0, CALLSUBR]), &recursive, usize::MAX).is_err());
-        let underflow = t1(&[0, RLINETO]);
-        assert!(convert_charstring(&underflow, &[], usize::MAX).is_err());
     }
 
     #[test]

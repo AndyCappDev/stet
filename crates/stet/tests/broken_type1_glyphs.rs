@@ -73,9 +73,12 @@ fn base_font(bad: &str) -> String {
     )
 }
 
+/// `seac` with five zero operands: in a CIDFont it draws nothing.
+const SEAC: &str = "8b8b8b8b8b0c06";
+
 /// CIDFont with Type 1 charstrings in a `GlyphDirectory`, composed and set
-/// at 50 points: CID 1 the box, CIDs 2, 3 and 4 the box with
-/// [`UNDERFLOW`], [`MISSING_SUBR`] and [`RUNAWAY`].
+/// at 50 points: CID 1 the box, CIDs 2, 3, 4 and 5 the box with
+/// [`UNDERFLOW`], [`MISSING_SUBR`], [`RUNAWAY`] and [`SEAC`].
 fn cid_font() -> String {
     let glyph = |bad: &str| format!("<00{}>", box_with(bad));
     format!(
@@ -83,10 +86,10 @@ fn cid_font() -> String {
          /CIDFontName /BrokenCID def /CIDFontType 0 def\n\
          /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> def\n\
          /FontBBox [0 0 1000 1000] def /FontMatrix [1 0 0 1 0 0] def\n\
-         /CIDCount 5 def /FDBytes 1 def /GDBytes 1 def /CIDMapOffset 0 def\n\
+         /CIDCount 6 def /FDBytes 1 def /GDBytes 1 def /CIDMapOffset 0 def\n\
          /FDArray [ << /FontType 1 /FontMatrix [0.001 0 0 0.001 0 0]\n\
                        /Private << /lenIV -1 /Subrs [ <8b0a> ] >> >> ] def\n\
-         /GlyphDirectory << 0 <008bf8880d0e> 1 {g1} 2 {g2} 3 {g3} 4 {g4} >> def\n\
+         /GlyphDirectory << 0 <008bf8880d0e> 1 {g1} 2 {g2} 3 {g3} 4 {g4} 5 {g5} >> def\n\
          CIDFontName currentdict end /CIDFont defineresource pop\n\
          /F /Identity-H [/BrokenCID /CIDFont findresource] composefont pop\n\
          /F findfont 50 scalefont setfont\n",
@@ -94,6 +97,7 @@ fn cid_font() -> String {
         g2 = glyph(UNDERFLOW),
         g3 = glyph(MISSING_SUBR),
         g4 = glyph(RUNAWAY),
+        g5 = glyph(SEAC),
     )
 }
 
@@ -209,5 +213,68 @@ fn a_runaway_cidfont_glyph_is_invalidfont_in_every_show_operator() {
         "<0004> true charpath",
     ] {
         assert_eq!(after(&font, op), "invalidfont 100 100\n", "{op}");
+    }
+}
+
+/// Bounding boxes of the fills among `elements`.
+#[cfg(feature = "pdf-output")]
+fn fills(elements: &[stet::DisplayElement]) -> Vec<[f64; 4]> {
+    use stet::DisplayElement;
+    use stet_fonts::geometry::PathSegment;
+    elements
+        .iter()
+        .filter_map(|e| match e {
+            DisplayElement::Fill { path, .. } => Some(path.segments.iter().fold(
+                [
+                    f64::INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                ],
+                |b, s| match *s {
+                    PathSegment::MoveTo(x, y) | PathSegment::LineTo(x, y) => {
+                        [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]
+                    }
+                    _ => b,
+                },
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// PDF output converts the CIDFont's glyphs to CFF, and the conversion
+/// dropped a broken one, so the PDF showed CID 0 where the page drew the
+/// glyph. It now converts each to what the page draws.
+#[cfg(feature = "pdf-output")]
+#[test]
+fn pdf_output_draws_broken_cidfont_glyphs_as_the_page_does() {
+    let ps = format!(
+        "%!PS\n<< /PageSize [400 200] >> setpagedevice\n{}\
+         100 100 moveto <00010002000300050001> show\nshowpage\n",
+        cid_font()
+    );
+    let mut interp = Interpreter::builder().build();
+    let pages = interp
+        .render_to_display_list(ps.as_bytes(), 72.0)
+        .expect("renders");
+    let page = fills(pages[0].display_list.elements());
+    // The box, the box short of operands, the box with `seac` in it and
+    // the box again; the glyph calling a missing subroutine draws nothing.
+    assert_eq!(page.len(), 4, "{page:?}");
+
+    let pdf = Interpreter::builder()
+        .build()
+        .render_to_pdf(ps.as_bytes(), 72.0)
+        .expect("writes a PDF");
+    assert!(String::from_utf8_lossy(&pdf).contains("/CIDFontType0C"));
+    let doc = stet_pdf_reader::PdfDocument::from_bytes(&pdf).expect("reads back");
+    let read = fills(doc.render_page(0, 72.0).expect("renders").elements());
+    assert_eq!(page.len(), read.len(), "page {page:?}\nPDF {read:?}");
+    for (a, b) in page.iter().zip(&read) {
+        assert!(
+            a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.01),
+            "page {a:?} PDF {b:?}"
+        );
     }
 }

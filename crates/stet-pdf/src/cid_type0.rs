@@ -452,7 +452,9 @@ fn prepare_glyph_data(
         let Ok(glyph) =
             type1_to_type2::convert_charstring_transformed(cs, &source.subrs, source.len_iv, &fold)
         else {
-            // A broken charstring: the glyph is missing, so CID 0 shows.
+            // A charstring that runs past the interpreter's limits, which
+            // showing it raises `invalidfont` for, or whose outline Type 2
+            // cannot write: the glyph is missing, so CID 0 shows.
             continue;
         };
         let out = *fd_out[fd].get_or_insert_with(|| {
