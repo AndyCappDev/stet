@@ -2354,7 +2354,8 @@ pub(crate) fn sample_device_tint_transform(
 /// `None` when the transform fails, or when `num_inputs` is more than a
 /// table can span: the number of colorants is the program's to choose, and
 /// the grid has `samples ^ num_inputs` points, each one a run of the tint
-/// transform procedure.
+/// transform procedure. What those runs allocate is freed when the table is
+/// done ([`reclaiming_pure_calls`](crate::vm_ops::reclaiming_pure_calls)).
 pub(crate) fn sample_tint_transform(
     ctx: &mut Context,
     tint_transform: PsObject,
@@ -2371,8 +2372,36 @@ pub(crate) fn sample_tint_transform(
     let samples_per_dim =
         stet_graphics::device::TintLookupTable::grid_samples(num_inputs, preferred)?;
     let total_entries = (samples_per_dim as usize).pow(num_inputs);
-    let mut data = Vec::with_capacity(total_entries * num_outputs as usize);
+    let data = crate::vm_ops::reclaiming_pure_calls(ctx, |ctx| {
+        sample_grid(
+            ctx,
+            tint_transform,
+            num_inputs,
+            num_outputs,
+            samples_per_dim,
+            total_entries,
+        )
+    })?;
 
+    Some(stet_graphics::device::TintLookupTable {
+        num_inputs,
+        num_outputs,
+        samples_per_dim,
+        data,
+    })
+}
+
+/// The tint transform's outputs at each of `total_entries` points of a grid
+/// with `samples_per_dim` samples a side, for [`sample_tint_transform`].
+fn sample_grid(
+    ctx: &mut Context,
+    tint_transform: PsObject,
+    num_inputs: u32,
+    num_outputs: u32,
+    samples_per_dim: u32,
+    total_entries: usize,
+) -> Option<Vec<f32>> {
+    let mut data = Vec::with_capacity(total_entries * num_outputs as usize);
     for idx in 0..total_entries {
         // Convert linear index to per-dimension coordinates (row-major: dim 0 varies slowest)
         let mut coords = vec![0usize; num_inputs as usize];
@@ -2401,13 +2430,7 @@ pub(crate) fn sample_tint_transform(
         }
         data.extend_from_slice(&outputs);
     }
-
-    Some(stet_graphics::device::TintLookupTable {
-        num_inputs,
-        num_outputs,
-        samples_per_dim,
-        data,
-    })
+    Some(data)
 }
 
 // ---------- Procedure data source support ----------

@@ -81,6 +81,33 @@ pub fn op_restore_now(ctx: &mut Context) -> Result<(), PsError> {
         return Err(e);
     }
 
+    match restore_checked(ctx, save_id, Context::vm_restore) {
+        Ok(()) => Ok(()),
+        Err(RestoreError::Refused(e)) => {
+            let _ = ctx.o_stack.push(save_obj);
+            Err(e)
+        }
+        Err(RestoreError::Failed(e)) => Err(e),
+    }
+}
+
+/// Why [`restore_checked`] did not finish.
+enum RestoreError {
+    /// Refused before the VM changed: the save is still valid.
+    Refused(PsError),
+    /// Failed in or after restoring the VM.
+    Failed(PsError),
+}
+
+/// Restore to `save_id`, whose `invalidrestore` checks have passed, with
+/// `restore_vm` doing the VM's part: switch page devices if the save's
+/// graphics state has another, restore the VM and the graphics state, and
+/// bring the display list's clip back into line.
+fn restore_checked(
+    ctx: &mut Context,
+    save_id: u32,
+    restore_vm: fn(&mut Context, u32) -> Result<(), PsError>,
+) -> Result<(), RestoreError> {
     // The page device the save's graphics state holds: if it is another
     // one, the current page device's EndPage runs now, before the restore
     // may reclaim it.
@@ -90,28 +117,19 @@ pub fn op_restore_now(ctx: &mut Context) -> Result<(), PsError> {
         .iter()
         .find(|l| l.save_id == save_id)
         .and_then(|l| l.gstate.page_device);
-    let how = match crate::device_ops::begin_reinstate(ctx, incoming) {
-        Ok(how) => how,
-        Err(e) => {
-            let _ = ctx.o_stack.push(save_obj);
-            return Err(e);
-        }
-    };
+    let how = crate::device_ops::begin_reinstate(ctx, incoming).map_err(RestoreError::Refused)?;
     // EndPage, if `begin_reinstate` ran one, is PostScript, and may have
     // left something in use the restore would reclaim. Its operands are
     // discarded (`device_ops::end_page_result`), but a dictionary it left on
     // the dictionary stack, say, is not, so check again, as Ghostscript does.
-    if how == crate::device_ops::Reactivation::FromPage
-        && let Err(e) = check_invalidrestore(ctx, save_id)
-    {
-        let _ = ctx.o_stack.push(save_obj);
-        return Err(e);
+    if how == crate::device_ops::Reactivation::FromPage {
+        check_invalidrestore(ctx, save_id).map_err(RestoreError::Refused)?;
     }
 
     // Capture clip version before restore so we can emit InitClip+Clip if it changed
     let old_clip_version = ctx.gstate.clip_path_version;
 
-    ctx.vm_restore(save_id)?;
+    restore_vm(ctx, save_id).map_err(RestoreError::Failed)?;
     ctx.save_group_depths.remove(&save_id);
     // Drop any later save records (their saves were invalidated by this
     // restore — vm_restore handles the actual save_stack truncation).
@@ -125,7 +143,93 @@ pub fn op_restore_now(ctx: &mut Context) -> Result<(), PsError> {
     // including clip_path, but doesn't update the display list)
     crate::graphics_state_ops::restore_device_clip(ctx, old_clip_version);
 
-    crate::device_ops::finish_reinstate(ctx, how)
+    crate::device_ops::finish_reinstate(ctx, how).map_err(RestoreError::Failed)
+}
+
+/// Run `calls`, which calls procedures the PLRM requires to be pure
+/// functions, then free everything they allocated in local VM.
+///
+/// stet has no garbage collector, so what a procedure allocates is freed
+/// only by a `restore`, and the interpreter may call such a procedure
+/// thousands of times at once: a tint transform is sampled into a table,
+/// 83,521 times for four colorants. One that begins `8 array 4 array`, as
+/// `pdftops` writes them, left 12 array slots each time, and a page that set
+/// such a space 41 times ran out of VM. PLRM 3e §4.8.4 says a tint
+/// transform "is called by the `setcolor` and `image` operators at
+/// unpredictable times" and so "must operate as a pure function without
+/// side effects": whatever it allocates is garbage once its results are
+/// taken.
+///
+/// So `calls` runs inside a save the interpreter makes, restored after.
+/// For a procedure that keeps to the rule, the restore only frees what it
+/// allocated; for one that does not, it also undoes what it wrote into
+/// older objects, the graphics state it changed and the `save`s it left
+/// open, as a `save` and `restore` around the call would. `calls` must
+/// leave the operand stack as it found it: whatever the procedures left
+/// above that depth is discarded, an object made since the save that one
+/// moved below it is replaced by `null`, and the dictionary stack is put
+/// back, so that nothing the restore frees stays in use.
+///
+/// Called while such a run is already in progress — a tint transform that
+/// sets a colour space, whose own tint transform is sampled in turn — it
+/// runs `calls` in the outer run's save, whose restore frees what it
+/// allocated too. A save and restore at every level of that recursion
+/// would cost as much again as the calls, which already multiply with
+/// each level until the nesting limit stops them.
+pub(crate) fn reclaiming_pure_calls<R>(
+    ctx: &mut Context,
+    calls: impl FnOnce(&mut Context) -> R,
+) -> R {
+    if ctx.in_pure_calls {
+        return calls(ctx);
+    }
+    let depth = ctx.o_stack.len();
+    let d_stack = ctx.d_stack.clone();
+    let save_id = match ctx.vm_save().value {
+        PsValue::Save(SaveLevel(id)) => id,
+        _ => unreachable!("vm_save returns a save object"),
+    };
+    ctx.in_pure_calls = true;
+    let result = calls(ctx);
+    ctx.in_pure_calls = false;
+    discard_newer(ctx, depth, &d_stack, save_id);
+    if let Err(RestoreError::Refused(_)) =
+        restore_checked(ctx, save_id, Context::vm_restore_after_pure_calls)
+    {
+        // A procedure set a page device, and the outgoing device's
+        // `EndPage` failed or left something new in use. Restore the VM
+        // anyway: the save cannot be left open, and with the stacks put
+        // back nothing the restore frees is reachable.
+        discard_newer(ctx, depth, &d_stack, save_id);
+        let old_clip_version = ctx.gstate.clip_path_version;
+        if ctx.vm_restore_after_pure_calls(save_id).is_ok() {
+            crate::graphics_state_ops::restore_device_clip(ctx, old_clip_version);
+        }
+    }
+    result
+}
+
+/// Put the operand and dictionary stacks back as [`reclaiming_pure_calls`]
+/// found them, so that restoring `save_id` frees nothing still on one: cut
+/// the operand stack to `depth`, replace any object below that made since
+/// the save with `null`, and put back the dictionary stack `d_stack`.
+fn discard_newer(ctx: &mut Context, depth: usize, d_stack: &[EntityId], save_id: u32) {
+    ctx.o_stack.truncate(depth);
+    let gstate_store_floor = ctx
+        .save_stack
+        .levels_ref()
+        .iter()
+        .find(|l| l.save_id == save_id)
+        .map_or(usize::MAX, |l| l.gstate_store_len);
+    for i in 0..ctx.o_stack.len() {
+        let obj = ctx.o_stack.as_slice()[i];
+        if is_newer_local(ctx, &obj, save_id) || is_newer_gstate(&obj, gstate_store_floor) {
+            ctx.o_stack.as_mut_slice()[i] = PsObject::null();
+        }
+    }
+    if ctx.d_stack != d_stack {
+        ctx.d_stack = d_stack.to_vec();
+    }
 }
 
 /// Check if any stack contains local composite objects newer than the save being restored.

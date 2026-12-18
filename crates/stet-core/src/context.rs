@@ -505,6 +505,14 @@ pub struct Context {
     /// interpreter state, not an argument.
     pub exec_sync_depth: u32,
 
+    /// Whether procedures the PLRM requires to be pure functions are being
+    /// run inside a save the interpreter restores after them, to free what
+    /// they allocated (`stet_ops::vm_ops::reclaiming_pure_calls`). Such a
+    /// run nested inside another — a tint transform that sets a colour
+    /// space, whose own tint transform is sampled in turn — uses the outer
+    /// save: its restore frees what the inner runs allocated too.
+    pub in_pure_calls: bool,
+
     /// The `exec_sync` calls in progress, for `restore`'s `invalidrestore`
     /// check (see [`crate::sync_frames`]). Maintained by the engine's
     /// `exec_sync` alongside [`exec_sync_depth`](Self::exec_sync_depth).
@@ -1555,6 +1563,7 @@ impl Context {
             name_resolve_cache: Vec::new(),
             interrupt_flag: None,
             exec_sync_depth: 0,
+            in_pure_calls: false,
             sync_frames: crate::sync_frames::SyncFrames::new(),
             max_local_vm: DEFAULT_MAX_LOCAL_VM,
             max_page_size_points: DEFAULT_MAX_PAGE_SIZE_POINTS,
@@ -1998,10 +2007,60 @@ impl Context {
 
         // Copy the fonts shown since the last restore before this one changes
         // them: it may reclaim them, or revert glyphs added to them.
+        self.freeze_shown_fonts();
+        self.restore_levels(save_id)
+    }
+
+    /// [`Self::vm_restore`] for a save the interpreter made itself, around
+    /// procedures it calls many times that the PLRM requires to be pure
+    /// functions, to free what they allocated.
+    ///
+    /// It copies the fonts shown so far only if the restore can change one:
+    /// if something older than the save was written to, which the restore
+    /// reverts, or a font shown since the save is newer than it, which the
+    /// restore reclaims. A restore that does neither leaves every font as
+    /// it was, and copying them anyway would close their instances early:
+    /// text shown after it opens a new one, and PDF output ends its text
+    /// object where the instance changes, so a line of text set either side
+    /// of a colour space was split in two.
+    pub fn vm_restore_after_pure_calls(&mut self, save_id: u32) -> Result<(), PsError> {
+        if !self.save_stack.is_valid(save_id) {
+            return Err(PsError::InvalidRestore);
+        }
+        if self.restore_can_change_fonts(save_id) {
+            self.freeze_shown_fonts();
+        }
+        self.restore_levels(save_id)
+    }
+
+    /// Copy the fonts shown since the last restore out of the VM
+    /// ([`FontSnapshots::freeze_live`](crate::font_snapshot::FontSnapshots::freeze_live)).
+    fn freeze_shown_fonts(&mut self) {
         let mut font_snapshots = std::mem::take(&mut self.font_snapshots);
         font_snapshots.freeze_live(self);
         self.font_snapshots = font_snapshots;
+    }
 
+    /// Whether restoring to `save_id` can change a font that has been shown:
+    /// whether anything older than the save has been written to since, or a
+    /// font shown since the last restore is a local dictionary made after
+    /// the save.
+    fn restore_can_change_fonts(&self, save_id: u32) -> bool {
+        let levels = self.save_stack.levels_ref();
+        let Some(target) = levels.iter().find(|l| l.save_id == save_id) else {
+            return true;
+        };
+        levels
+            .iter()
+            .filter(|l| l.save_id >= save_id)
+            .any(|l| !l.records.is_empty())
+            || self
+                .font_snapshots
+                .shows_local_font_from(target.marks.dict_entities)
+    }
+
+    /// The work of [`Self::vm_restore`] once the fonts are copied.
+    fn restore_levels(&mut self, save_id: u32) -> Result<(), PsError> {
         // Per PLRM: "restore can reset VM to the state represented by any
         // save object that is still valid, not necessarily the one produced
         // by the most recent save."  Pop the target level AND all newer

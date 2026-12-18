@@ -37,6 +37,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on every page. `setcurrentpoint` away from the current point now
   continues the path from where it was, as Ghostscript and the page
   render do, where the PDF started a new subpath.
+- **A page that sets Separation and DeviceN colour spaces no longer runs
+  out of memory.** Setting such a space, and drawing an image in one,
+  runs its tint transform at every point of a table — 256 times for one
+  colorant, 83,521 for four — and stet frees memory only at `restore`,
+  so whatever the transform allocated stayed. `pdftops` writes tint
+  transforms that begin `2 array 1 array`, and two of its conversions
+  stopped with `VMerror` at 2.4 and 2.5 GB whatever the output device:
+  one page set a four-colorant space 41 times. The PLRM requires a tint
+  transform to be a pure function, so the table is now built inside a
+  save that is restored once it is done; that page now draws in 350 MB,
+  and the other document's 25 pages in 800 MB. A transform that leaves
+  things on the operand or dictionary stack, or writes into other
+  objects, has that undone with the rest, where values it left on the
+  stack piled up there, one set for each point of the table.
 
 ## [0.13.0] — 2026-12-15
 

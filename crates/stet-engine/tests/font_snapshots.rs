@@ -528,3 +528,24 @@ fn a_glyph_without_a_code_is_given_one() {
     }
     assert!(copies[1..7].iter().all(|copy| Arc::ptr_eq(copy, copies[1])));
 }
+
+/// Setting a Separation space samples its tint transform inside a save the
+/// interpreter restores, to free what the transform allocated. That restore
+/// changes no font, so it copies none: copying one closes its instance,
+/// and text shown after it opens another, where PDF output ends its text
+/// object — a line of text set either side of a colour space was split in
+/// two.
+#[test]
+fn text_either_side_of_a_sampled_colour_space_shares_one_copy() {
+    let (mut ctx, pages) = ctx(true);
+    run(
+        &mut ctx,
+        "/Times-Roman findfont 12 scalefont setfont 72 72 moveto (A) show\n\
+         [/Separation /Spot /DeviceCMYK { 2 array pop 0 0 0 4 -1 roll }] setcolorspace\n\
+         (B) show showpage\n",
+    );
+    let texts = texts(&pages);
+    assert_eq!(texts.len(), 2);
+    assert!(texts[0].font_snapshot.is_some());
+    assert_eq!(texts[0].font_snapshot, texts[1].font_snapshot);
+}

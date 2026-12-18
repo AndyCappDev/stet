@@ -381,6 +381,14 @@ impl FontSnapshots {
         Arc::new(FrozenDict { entries })
     }
 
+    /// Whether a font shown since the last `restore` is a local dictionary
+    /// whose entity index is `mark` or more — one made after the save whose
+    /// marks give `mark`, which restoring that save reclaims.
+    pub fn shows_local_font_from(&self, mark: usize) -> bool {
+        let newer = |e: &EntityId| !e.is_global() && e.raw_index() >= mark;
+        self.live.keys().any(newer) || self.live_named.keys().any(|(e, _)| newer(e))
+    }
+
     /// Freeze every instance shown since the last `restore`, and close them:
     /// text shown afterwards opens new ones. `restore` calls this before it
     /// changes the VM.
