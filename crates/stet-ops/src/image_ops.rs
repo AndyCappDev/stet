@@ -13,7 +13,7 @@ use stet_core::graphics_state::ColorSpace;
 use stet_core::object::{PsObject, PsValue};
 use stet_fonts::geometry::{Matrix, PathSegment, PsPath};
 use stet_graphics::color::{DeviceColor, FillRule};
-use stet_graphics::device::{ImageColorSpace, ImageParams};
+use stet_graphics::device::{ImageColorSpace, ImageParams, TintLookupTable};
 use stet_graphics::display_list::{DisplayElement, DisplayList, SoftMaskParams, SoftMaskSubtype};
 use stet_graphics::icc::intent_from_byte;
 use stet_graphics::image_limits::{validate_image_dimension, validate_image_size};
@@ -2149,46 +2149,29 @@ fn capture_image_cs(ctx: &mut Context, cs: ColorSpace) -> Option<ImageColorSpace
             params: params.clone(),
         }),
         ColorSpace::Separation {
-            name,
-            alt_space,
-            tint_transform,
-            num_alt_components,
+            ref name,
+            ref alt_space,
+            ..
         } => {
-            let alt_ics = alt_space_to_image_cs(&alt_space);
-            let table = sample_device_tint_transform(
-                ctx,
-                tint_transform,
-                1,
-                &alt_space,
-                num_alt_components,
-            )?;
+            let tint_table = space_tint_table(ctx, &cs)?;
             Some(ImageColorSpace::Separation {
-                name,
-                alt_space: Box::new(alt_ics),
-                tint_table: Arc::new(table),
+                name: name.clone(),
+                alt_space: Box::new(alt_space_to_image_cs(alt_space)),
+                tint_table,
             })
         }
+        // More colorants than a table can span give no table, and the
+        // caller falls back.
         ColorSpace::DeviceN {
-            names,
-            num_colorants,
-            alt_space,
-            tint_transform,
-            num_alt_components,
+            ref names,
+            ref alt_space,
+            ..
         } => {
-            // More colorants than a table can span: `sample_tint_transform`
-            // returns `None` and the caller falls back.
-            let alt_ics = alt_space_to_image_cs(&alt_space);
-            let table = sample_device_tint_transform(
-                ctx,
-                tint_transform,
-                num_colorants,
-                &alt_space,
-                num_alt_components,
-            )?;
+            let tint_table = space_tint_table(ctx, &cs)?;
             Some(ImageColorSpace::DeviceN {
-                names,
-                alt_space: Box::new(alt_ics),
-                tint_table: Arc::new(table),
+                names: names.clone(),
+                alt_space: Box::new(alt_space_to_image_cs(alt_space)),
+                tint_table,
             })
         }
         // CIE DEF/DEFG: pre-convert at op time
@@ -2305,6 +2288,87 @@ pub(crate) fn tint_table_space(alt: &ColorSpace) -> TintTableSpace {
         ColorSpace::ICCBased { .. } => TintTableSpace::Rgb,
         _ => TintTableSpace::ConvertedRgb,
     }
+}
+
+/// The tint table of the current colour space, when it is a Separation or
+/// DeviceN space: [`space_tint_table`], without copying the space once the
+/// table is built.
+pub(crate) fn current_tint_table(ctx: &mut Context) -> Option<Arc<TintLookupTable>> {
+    let (tables, key) = match &ctx.gstate.color_space {
+        ColorSpace::Separation {
+            alt_space,
+            tint_tables,
+            ..
+        }
+        | ColorSpace::DeviceN {
+            alt_space,
+            tint_tables,
+            ..
+        } => (tint_tables, tint_table_key(ctx, alt_space)),
+        _ => return None,
+    };
+    if let Some(table) = tables.built(key) {
+        return table;
+    }
+    let cs = ctx.gstate.color_space.clone();
+    space_tint_table(ctx, &cs)
+}
+
+/// The tint transform of `cs`, a Separation or DeviceN space, sampled into
+/// a table in a device space ([`sample_device_tint_transform`]): built the
+/// first time a paint or an image needs it, and kept with the space for
+/// every copy of it ([`TintTables`](stet_core::graphics_state::TintTables)).
+///
+/// `None` for another space, and when the transform gives no table.
+pub(crate) fn space_tint_table(ctx: &mut Context, cs: &ColorSpace) -> Option<Arc<TintLookupTable>> {
+    let (tables, tint_transform, num_inputs, alt_space, num_alt_components) = match cs {
+        ColorSpace::Separation {
+            alt_space,
+            tint_transform,
+            num_alt_components,
+            tint_tables,
+            ..
+        } => (
+            tint_tables,
+            *tint_transform,
+            1,
+            alt_space,
+            *num_alt_components,
+        ),
+        ColorSpace::DeviceN {
+            num_colorants,
+            alt_space,
+            tint_transform,
+            num_alt_components,
+            tint_tables,
+            ..
+        } => (
+            tint_tables,
+            *tint_transform,
+            *num_colorants,
+            alt_space,
+            *num_alt_components,
+        ),
+        _ => return None,
+    };
+    tables.get_or_build(tint_table_key(ctx, alt_space), || {
+        sample_device_tint_transform(
+            ctx,
+            tint_transform,
+            num_inputs,
+            alt_space,
+            num_alt_components,
+        )
+    })
+}
+
+/// Which of a space's tint tables [`sample_device_tint_transform`] would
+/// build now: a table converted to RGB from a CIE-based alternate is
+/// converted under the rendering intent, and there is one for each; any
+/// other is the transform's own values, the same under every intent.
+fn tint_table_key(ctx: &Context, alt_space: &ColorSpace) -> Option<u8> {
+    matches!(tint_table_space(alt_space), TintTableSpace::ConvertedRgb)
+        .then_some(ctx.gstate.rendering_intent)
 }
 
 /// [`sample_tint_transform`], with the table in a device space

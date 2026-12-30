@@ -5,7 +5,7 @@
 //! Sampling a tint transform into a table frees what the transform
 //! allocated.
 //!
-//! `setcolorspace` and `image` run a Separation or DeviceN space's tint
+//! The first paint or image in a Separation or DeviceN space runs its tint
 //! transform at every point of a grid — 256 times for one colorant, 83,521
 //! for four — and stet has no garbage collector. `pdftops` writes tint
 //! transforms that begin `2 array 1 array`, so each sampling left thousands
@@ -17,11 +17,14 @@
 //! they leave on the stacks, write into older objects or leave open must
 //! not survive the restore in a form that names what it freed. Debug builds
 //! audit for such references after every restore, so a test here that
-//! leaves one panics. They watch `image`, which only samples:
-//! `setcolorspace` also calls the transform once, outside the save, to set
-//! the initial colour as `setcolor` does, and what that call does stays.
+//! leaves one panics. They watch the first `image` in a space, which only
+//! samples: `setcolorspace` calls the transform once, outside the save, to
+//! set the initial colour as `setcolor` does, and what that call does
+//! stays.
 
 use stet_core::context::Context;
+use stet_core::device::SpotColorSpace;
+use stet_core::display_list::DisplayElement;
 use stet_core::object::PsValue;
 
 fn ctx() -> Context {
@@ -58,13 +61,31 @@ fn arrays(ctx: &Context) -> (usize, usize) {
     )
 }
 
-/// The current space's tint table: its first and last samples.
+/// Local array slots and entities `src` leaves in use.
+fn left_by(ctx: &mut Context, src: &str) -> (usize, usize) {
+    let before = arrays(ctx);
+    run(ctx, src);
+    let after = arrays(ctx);
+    (after.0 - before.0, after.1 - before.1)
+}
+
+/// The tint table of the last fill: its first and last samples.
 fn table_ends(ctx: &Context) -> (Vec<f32>, Vec<f32>) {
     let table = ctx
-        .gstate
-        .cached_tint_table
-        .as_ref()
-        .expect("the space has a tint table");
+        .current_display_list()
+        .elements()
+        .iter()
+        .rev()
+        .find_map(|element| match element {
+            DisplayElement::Fill { params, .. } => params.spot_color.as_ref(),
+            _ => None,
+        })
+        .map(|spot| match &spot.color_space {
+            SpotColorSpace::Separation { tint_table, .. }
+            | SpotColorSpace::DeviceN { tint_table, .. } => tint_table.clone(),
+            _ => panic!("unexpected spot colour space"),
+        })
+        .expect("the fill has a tint table");
     let n = table.num_outputs as usize;
     (
         table.data[..n].to_vec(),
@@ -85,12 +106,13 @@ fn separation(body: &str) -> String {
 }
 
 #[test]
-fn setcolorspace_frees_what_the_tint_transform_allocates() {
+fn painting_frees_what_the_tint_transform_allocates() {
     let mut c = ctx();
     run(&mut c, &separation("2 array 1 array pop pop"));
     run(
         &mut c,
-        "/once { cs setcolorspace } def once\n/many { 50 { once } repeat } def\n",
+        "/once { cs setcolorspace 0 0 1 1 rectfill } def once\n\
+         /many { 50 { once } repeat } def\n",
     );
     let before = arrays(&c);
 
@@ -117,7 +139,7 @@ fn a_devicen_space_frees_what_its_tint_transform_allocates() {
     run(
         &mut c,
         "/cs [/DeviceN [/A /B] /DeviceCMYK { 4 array pop 0 0 4 2 roll }] def\n\
-         /once { cs setcolorspace } def once\n\
+         /once { cs setcolorspace 0 0 1 1 rectfill } def once\n\
          /many { 5 { once } repeat } def\n",
     );
     let before = arrays(&c);
@@ -141,13 +163,17 @@ fn a_devicen_space_frees_what_its_tint_transform_allocates() {
 fn image_frees_what_the_tint_transform_allocates() {
     let mut c = ctx();
     run(&mut c, &separation("2 array 1 array pop pop"));
+    // A space is sampled once, by the first image in it, so each image
+    // here is in a space just set.
     run(
         &mut c,
-        "cs setcolorspace img\n/many { 20 { img } repeat } def\n",
+        "cs setcolorspace img\n\
+         /set { 20 { cs setcolorspace } repeat } def\n\
+         /set_and_draw { 20 { cs setcolorspace img } repeat } def\n",
     );
-    let before = arrays(&c);
-    run(&mut c, "many\n");
-    assert_eq!(arrays(&c), before, "sampling for image left arrays behind");
+    let set = left_by(&mut c, "set\n");
+    let set_and_draw = left_by(&mut c, "set_and_draw\n");
+    assert_eq!(set_and_draw, set, "sampling for image left arrays behind");
 }
 
 #[test]
@@ -215,14 +241,16 @@ fn a_tint_transform_that_fails_leaves_nothing_behind() {
         "/cs [/Separation /Spot /DeviceCMYK { 2 array pop no_such_name }] def\n\
          /d << /ImageType 1 /Width 4 /Height 1 /BitsPerComponent 8 /Decode [0 1]\n\
                /ImageMatrix [4 0 0 1 0 0] /DataSource <00407FFF> >> def\n\
+         /set { cs { setcolorspace } stopped pop clear } def\n\
          /img { mark { d image } stopped pop cleartomark } def\n\
-         cs { setcolorspace } stopped pop clear img\n\
-         /many { 20 { img } repeat } def\n",
+         set img\n\
+         /sets { 20 { set } repeat } def\n\
+         /sets_and_draws { 20 { set img } repeat } def\n",
     );
-    let before = arrays(&c);
-    run(&mut c, "many count\n");
+    let set = left_by(&mut c, "sets\n");
+    let set_and_draw = left_by(&mut c, "sets_and_draws count\n");
     assert_eq!(top_int(&mut c), 0, "the stack is as it was");
-    assert_eq!(arrays(&c), before, "sampling left arrays behind");
+    assert_eq!(set_and_draw, set, "sampling left arrays behind");
 }
 
 #[test]
@@ -232,14 +260,20 @@ fn a_space_set_inside_a_tint_transform_is_freed_with_it() {
         &mut c,
         "/inner [/Separation /In /DeviceCMYK { 2 array pop 0 0 0 4 -1 roll }] def\n",
     );
-    // Each of the 256 samples sets `inner`, whose own 256 samples allocate.
-    run(&mut c, &separation("inner setcolorspace 3 array pop"));
+    // Each of the 256 samples sets `inner` and paints in it, which samples
+    // `inner`, whose own 256 samples allocate.
     run(
         &mut c,
-        "cs setcolorspace img\n/many { 3 { img } repeat } def\n",
+        &separation("inner setcolorspace 0 0 1 1 rectfill 3 array pop"),
     );
-    let before = arrays(&c);
-    run(&mut c, "many count\n");
+    run(
+        &mut c,
+        "cs setcolorspace img\n\
+         /set { 3 { cs setcolorspace } repeat } def\n\
+         /set_and_draw { 3 { cs setcolorspace img } repeat } def\n",
+    );
+    let set = left_by(&mut c, "set\n");
+    let set_and_draw = left_by(&mut c, "set_and_draw count\n");
     assert_eq!(top_int(&mut c), 0, "the stack is as it was");
-    assert_eq!(arrays(&c), before, "sampling left arrays behind");
+    assert_eq!(set_and_draw, set, "sampling left arrays behind");
 }

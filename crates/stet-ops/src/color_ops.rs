@@ -11,7 +11,7 @@ use std::sync::Arc;
 use stet_core::context::Context;
 use stet_core::dict::DictKey;
 use stet_core::error::PsError;
-use stet_core::graphics_state::ColorSpace;
+use stet_core::graphics_state::{ColorSpace, TintTables};
 use stet_core::object::{EntityId, PsObject, PsValue};
 use stet_graphics::color::{CieAParams, CieAbcParams, CieDefParams, CieDefgParams, DeviceColor};
 use stet_graphics::device::{
@@ -396,8 +396,11 @@ pub fn op_setcolorspace(ctx: &mut Context) -> Result<(), PsError> {
                 ctx.gstate.color_space = cs;
                 ctx.gstate.color_space_object = Some(obj);
                 clear_pattern_color(ctx);
-                cache_tint_table(ctx);
-                install_initial_tints(ctx);
+                ctx.gstate.tint_values = None;
+                if let Err(e) = install_initial_tints(ctx) {
+                    ctx.o_stack.push(obj)?;
+                    return Err(e);
+                }
                 install_remapped_initial_color(ctx);
                 Ok(())
             } else {
@@ -466,80 +469,72 @@ fn install_remapped_initial_color(ctx: &mut Context) {
 /// Ghostscript runs the transform when the colour is first painted rather
 /// than here, so a transform that fails must not fail `setcolorspace`: the
 /// colour is then left black, as it was before the space had an initial
-/// colour at all. [`cache_tint_table`] has already run the same transform
-/// across its whole range by this point, so this adds no failure it could
-/// not have hit.
-fn install_initial_tints(ctx: &mut Context) {
+/// colour at all.
+///
+/// Except when the failure is the interpreter's limit rather than the
+/// transform's ([`interpreter_limit`]), which is the error: a transform that
+/// sets its own space recurses until it reaches the limit on nested calls,
+/// and carrying on past each failure there ran both of its calls at every
+/// level, two to the hundredth power in all.
+fn install_initial_tints(ctx: &mut Context) -> Result<(), PsError> {
     let n = match &ctx.gstate.color_space {
         ColorSpace::Separation { .. } => 1,
         ColorSpace::DeviceN { num_colorants, .. } => *num_colorants as usize,
-        ColorSpace::Indexed { .. } => {
-            install_initial_index(ctx);
-            return;
-        }
-        _ => return,
+        ColorSpace::Indexed { .. } => return install_initial_index(ctx),
+        _ => return Ok(()),
     };
     let depth = ctx.o_stack.len();
     let pushed = (0..n).all(|_| ctx.o_stack.push(PsObject::real(1.0)).is_ok());
-    if pushed && op_setcolor(ctx).is_ok() {
-        return;
+    let result = if pushed { op_setcolor(ctx) } else { Ok(()) };
+    if pushed && result.is_ok() {
+        return Ok(());
     }
     ctx.o_stack.truncate(depth);
     ctx.gstate.color = DeviceColor::black();
     ctx.gstate.tint_values = Some(vec![1.0; n]);
     ctx.gstate.color_components = Some(vec![1.0; n].into());
+    result.or_else(|e| interpreter_limit(ctx, e))
 }
 
 /// Paint the initial colour of an Indexed space: palette entry 0, as
 /// `setcolor` would set it (PLRM, `setcolorspace`). A lookup procedure or
 /// tint transform that fails leaves the colour black, for the reason
-/// [`install_initial_tints`] gives.
-fn install_initial_index(ctx: &mut Context) {
+/// [`install_initial_tints`] gives, and the same limits are errors.
+fn install_initial_index(ctx: &mut Context) -> Result<(), PsError> {
     let depth = ctx.o_stack.len();
-    if ctx.o_stack.push(PsObject::int(0)).is_ok() && op_setcolor(ctx).is_ok() {
-        return;
+    let pushed = ctx.o_stack.push(PsObject::int(0)).is_ok();
+    let result = if pushed { op_setcolor(ctx) } else { Ok(()) };
+    if pushed && result.is_ok() {
+        return Ok(());
     }
     ctx.o_stack.truncate(depth);
     ctx.gstate.color = DeviceColor::black();
     ctx.gstate.color_components = Some(Arc::from([0.0]));
+    result.or_else(|e| interpreter_limit(ctx, e))
 }
 
-/// Sample and cache the tint transform for Separation/DeviceN color spaces.
-/// Called after setcolorspace installs a new color space.
-fn cache_tint_table(ctx: &mut Context) {
-    match &ctx.gstate.color_space {
-        ColorSpace::Separation {
-            alt_space,
-            tint_transform,
-            num_alt_components,
-            ..
-        } => {
-            let tt = *tint_transform;
-            let nac = *num_alt_components;
-            let alt = alt_space.clone();
-            ctx.gstate.cached_tint_table =
-                crate::image_ops::sample_device_tint_transform(ctx, tt, 1, &alt, nac).map(Arc::new);
+/// `error` when it is a limit of the interpreter's that a procedure ran
+/// into, rather than a failure of the procedure's own: the job's deadline,
+/// or the limit on nested procedure calls. An operator that carries on
+/// when a procedure it runs fails passes these on, or a procedure that
+/// recurses runs on past them. `Ok` for any other error.
+///
+/// An error raised inside a procedure the procedure runs in turn has been
+/// through the PostScript error handler by the time it gets here, and comes
+/// back as `stop`, with its name in `$error`.
+fn interpreter_limit(ctx: &Context, error: PsError) -> Result<(), PsError> {
+    let limit = match error {
+        PsError::Timeout | PsError::ExecStackOverflow => true,
+        PsError::Stop => {
+            ctx.newerror()
+                && matches!(
+                    ctx.error_name().as_deref(),
+                    Some("execstackoverflow" | "timeout")
+                )
         }
-        ColorSpace::DeviceN {
-            alt_space,
-            num_colorants,
-            tint_transform,
-            num_alt_components,
-            ..
-        } => {
-            let tt = *tint_transform;
-            let nc = *num_colorants;
-            let nac = *num_alt_components;
-            let alt = alt_space.clone();
-            ctx.gstate.cached_tint_table =
-                crate::image_ops::sample_device_tint_transform(ctx, tt, nc, &alt, nac)
-                    .map(Arc::new);
-        }
-        _ => {
-            ctx.gstate.cached_tint_table = None;
-        }
-    }
-    ctx.gstate.tint_values = None;
+        _ => false,
+    };
+    if limit { Err(error) } else { Ok(()) }
 }
 
 /// `currentcolorspace`: — → array
@@ -1906,6 +1901,7 @@ fn parse_separation_colorspace(
         alt_space: Box::new(alt_space),
         tint_transform,
         num_alt_components: num_alt,
+        tint_tables: TintTables::new(),
     })
 }
 
@@ -1942,6 +1938,7 @@ fn parse_devicen_colorspace(
         alt_space: Box::new(alt_space),
         tint_transform,
         num_alt_components: num_alt,
+        tint_tables: TintTables::new(),
     })
 }
 
@@ -2343,11 +2340,13 @@ pub fn precompute_cie_decode_tables(
             alt_space,
             tint_transform,
             num_alt_components,
+            tint_tables,
         } => Ok(ColorSpace::Separation {
             name,
             alt_space: Box::new(precompute_cie_decode_tables(ctx, *alt_space)?),
             tint_transform,
             num_alt_components,
+            tint_tables,
         }),
         ColorSpace::DeviceN {
             names,
@@ -2355,12 +2354,14 @@ pub fn precompute_cie_decode_tables(
             alt_space,
             tint_transform,
             num_alt_components,
+            tint_tables,
         } => Ok(ColorSpace::DeviceN {
             names,
             num_colorants,
             alt_space: Box::new(precompute_cie_decode_tables(ctx, *alt_space)?),
             tint_transform,
             num_alt_components,
+            tint_tables,
         }),
         // Non-CIE color spaces pass through unchanged
         other => Ok(other),

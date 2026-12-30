@@ -770,6 +770,7 @@ mod tests {
             }),
             tint_transform: PsObject::null(),
             num_alt_components: 4,
+            tint_tables: Default::default(),
         };
         let found = audit_dangling_refs(&ctx);
         assert_eq!(found.len(), 1, "{found:?}");

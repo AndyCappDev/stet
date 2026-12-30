@@ -38,19 +38,6 @@ fn deeply_nested_procedure_does_not_overflow_the_stack() {
     let _ = run(&source, None);
 }
 
-/// A `/Separation` colour space whose tint transform sets that same colour
-/// space. Each round trip is another `exec_sync` frame, and roughly 200 bytes
-/// of input aborted the process before the depth cap.
-#[test]
-fn self_referential_tint_transform_does_not_overflow_the_stack() {
-    let source = "\
-        /tintproc { } def\n\
-        /CS [ /Separation /Spot /DeviceGray { tintproc } ] def\n\
-        /tintproc { 0.5 CS setcolorspace 0.5 setcolor } def\n\
-        CS setcolorspace 0.5 setcolor\n";
-    let _ = run(source, None);
-}
-
 /// A program that never terminates but never recurses either — no depth or
 /// allocation guard applies, only the deadline.
 #[test]

@@ -970,6 +970,13 @@ impl Context {
     /// Call once per eval-loop iteration. Almost every call decrements a
     /// counter and returns; only one call in `DEADLINE_CHECK_INTERVAL`
     /// consults the clock.
+    ///
+    /// Once the deadline has passed, every call fails. An operator that
+    /// runs a procedure and carries on when it fails — `setcolorspace`
+    /// setting the initial colour, a tint table being sampled — would
+    /// otherwise take the one failure for the procedure's and go on: a tint
+    /// transform that sets its own space then ran on for good past
+    /// `--timeout`.
     #[inline]
     pub fn check_deadline(&mut self) -> Result<(), PsError> {
         // Test the deadline before touching the counter. With no timeout set —
@@ -987,6 +994,7 @@ impl Context {
             if let Some(deadline) = self.deadline
                 && std::time::Instant::now() >= deadline
             {
+                self.steps_to_deadline_check = 1;
                 return Err(PsError::Timeout);
             }
         }
@@ -2470,6 +2478,21 @@ impl Default for Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deadline_that_has_passed_fails_every_check() {
+        let mut ctx = Context::new();
+        ctx.set_timeout(Some(std::time::Duration::ZERO));
+        let first = (1..=DEADLINE_CHECK_INTERVAL)
+            .find(|_| ctx.check_deadline().is_err())
+            .expect("the deadline is noticed within one interval");
+        assert_eq!(first, DEADLINE_CHECK_INTERVAL);
+        for _ in 0..10 {
+            assert_eq!(ctx.check_deadline(), Err(PsError::Timeout));
+        }
+        ctx.set_timeout(None);
+        assert_eq!(ctx.check_deadline(), Ok(()));
+    }
 
     #[test]
     fn test_context_creation() {

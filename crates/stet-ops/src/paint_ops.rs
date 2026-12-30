@@ -17,10 +17,13 @@ use stet_graphics::device::{
 };
 use stet_graphics::display_list::{DisplayElement, DisplayList, GroupColorSpace, GroupParams};
 
-/// Capture the current SpotColor from graphics state if in Separation/DeviceN mode.
-pub(crate) fn capture_spot_color(ctx: &Context) -> Option<SpotColor> {
+/// Capture the current SpotColor from graphics state if in Separation/DeviceN
+/// mode, sampling the space's tint table if this is the first paint in it
+/// ([`crate::image_ops::space_tint_table`]).
+pub(crate) fn capture_spot_color(ctx: &mut Context) -> Option<SpotColor> {
+    ctx.gstate.tint_values.as_ref()?;
+    let table = crate::image_ops::current_tint_table(ctx)?;
     let tints = ctx.gstate.tint_values.as_ref()?;
-    let table = ctx.gstate.cached_tint_table.as_ref()?;
     let cs = match &ctx.gstate.color_space {
         ColorSpace::Separation {
             name, alt_space, ..
@@ -70,7 +73,8 @@ pub(crate) struct PaintColor {
 }
 
 /// Capture [`PaintColor`] from the graphics state.
-pub(crate) fn capture_paint_color(ctx: &Context) -> PaintColor {
+pub(crate) fn capture_paint_color(ctx: &mut Context) -> PaintColor {
+    let spot_color = capture_spot_color(ctx);
     let color = ctx.gstate.color.clone();
     let space = &ctx.gstate.color_space;
     // PostScript ICCBased CMYK through a profile yields an RGB colour with no
@@ -88,7 +92,7 @@ pub(crate) fn capture_paint_color(ctx: &Context) -> PaintColor {
         opm_paired: overprint_mode == 1,
         painted_channels: painted_channels_for_space(space),
         is_device_cmyk,
-        spot_color: capture_spot_color(ctx),
+        spot_color,
         transfer: capture_transfer_state(ctx),
         color,
     }

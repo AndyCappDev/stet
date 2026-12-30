@@ -7,8 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- **`stet_core::graphics_state::ColorSpace::Separation` and `DeviceN`
+  have a new field, `tint_tables`**, and **`GraphicsState` no longer has
+  `cached_tint_table`**. A space's tint transform is now sampled into a
+  table when a paint or image first needs one, and the table is kept
+  with the space (see Changed). Code that builds either variant, or
+  matches one without `..`, needs the field: `TintTables::new()` for a
+  newly set space.
+
+### Changed
+
+- **Separation and DeviceN spaces are sampled only when something is
+  drawn in them.** A space's tint table is its tint transform run at
+  every point of a grid — 256 times for one colorant, 83,521 for four.
+  `setcolorspace` built one for every space set, whether or not anything
+  was drawn in it, and each image in the space built its own again. The
+  table is now built by the first paint or image in the space, and
+  shared by every copy of the space: those `gsave` and `save` make, and
+  an Indexed space over it. Of two `pdftops` conversions, one now draws
+  in 76 s where it took 125, and the other in 532 s where it took 657.
+  A table converted to RGB from a CIE-based alternate is converted under
+  the rendering intent in force when it is drawn with, as an image's
+  already was, where a fill's was converted under the one in force at
+  `setcolorspace`.
+
 ### Fixed
 
+- **A tint transform that sets its own colour space no longer runs
+  forever, and `--timeout` stops it.** `setcolorspace` runs a
+  Separation or DeviceN space's transform to set the initial colour, and
+  carries on with black when the transform fails, as Ghostscript does.
+  It carried on too when the failure was the limit on nested calls, so a
+  transform that set its own space and then the colour, 200 bytes of
+  PostScript, ran both at every level down to that limit: 2^100 calls.
+  It now raises `execstackoverflow` there. Such a loop also took the
+  `--timeout` deadline, reported once, for the transform's own failure
+  and went on; a deadline that has passed now fails everything run after
+  it.
 - **A Type 1 glyph with a malformed charstring is drawn as Ghostscript
   draws it.** An operator with fewer operands than it takes stopped
   `show`, `stringwidth`, `charpath` and the other show operators with

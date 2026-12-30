@@ -6,7 +6,7 @@
 
 use crate::display_list::DisplayList;
 use crate::object::PsObject;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 // ── Re-exports from stet-fonts and stet-graphics ────────────────────────────
 // These types used to be defined here. Re-export for backward compatibility.
@@ -71,6 +71,9 @@ pub enum ColorSpace {
         alt_space: Box<ColorSpace>,
         tint_transform: crate::object::PsObject,
         num_alt_components: u32,
+        /// The transform sampled into tables, as a paint or image first
+        /// needs one.
+        tint_tables: TintTables,
     },
     /// DeviceN color space: `[/DeviceN names alternativeSpace tintTransform]`.
     /// N tint components mapped to alternative space via tint transform procedure.
@@ -80,6 +83,9 @@ pub enum ColorSpace {
         alt_space: Box<ColorSpace>,
         tint_transform: crate::object::PsObject,
         num_alt_components: u32,
+        /// The transform sampled into tables, as a paint or image first
+        /// needs one.
+        tint_tables: TintTables,
     },
     /// Pattern color space: `/Pattern`, `[/Pattern]` or `[/Pattern base]`.
     ///
@@ -161,12 +167,14 @@ impl PartialEq for ColorSpace {
                     alt_space: a1,
                     tint_transform: t1,
                     num_alt_components: n1,
+                    ..
                 },
                 Separation {
                     name: name2,
                     alt_space: a2,
                     tint_transform: t2,
                     num_alt_components: n2,
+                    ..
                 },
             ) => name1 == name2 && a1 == a2 && t1 == t2 && n1 == n2,
             (
@@ -176,6 +184,7 @@ impl PartialEq for ColorSpace {
                     alt_space: a1,
                     tint_transform: t1,
                     num_alt_components: n1,
+                    ..
                 },
                 DeviceN {
                     names: names2,
@@ -183,11 +192,98 @@ impl PartialEq for ColorSpace {
                     alt_space: a2,
                     tint_transform: t2,
                     num_alt_components: n2,
+                    ..
                 },
             ) => names1 == names2 && nc1 == nc2 && a1 == a2 && t1 == t2 && n1 == n2,
             (Pattern { base: b1 }, Pattern { base: b2 }) => b1 == b2,
             _ => false,
         }
+    }
+}
+
+/// A Separation or DeviceN space's tint transform sampled into lookup
+/// tables, which the renderer, the overprint simulation and PDF output read
+/// a spot colour through.
+///
+/// A table is the transform run at every point of a grid — 256 times for
+/// one colorant, 83,521 for four — so one is built only when a paint or an
+/// image first needs it, and every copy of the space shares it: those
+/// `gsave` and `save` make, and an Indexed space's base. Many spaces a
+/// program sets are never painted in. Each `setcolorspace` makes a new
+/// space, and so new tables, as a program may have redefined what its
+/// transform calls. Equality of spaces ignores them.
+#[derive(Clone, Default)]
+pub struct TintTables(Arc<Mutex<TintTablesState>>);
+
+/// What [`TintTables`] shares between copies of a space.
+#[derive(Default)]
+struct TintTablesState {
+    /// A table is being built, by running the transform.
+    building: bool,
+    /// The tables built, by key; `None` where the transform gave none.
+    built: Vec<(Option<u8>, Option<Arc<crate::device::TintLookupTable>>)>,
+}
+
+impl TintTables {
+    /// Tables for a newly set space: none built yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, TintTablesState> {
+        // Nothing runs with the lock held, so no panic can poison it.
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The table for `key`, if one has been built: `Some(None)` when the
+    /// transform gave none. `key` tells apart tables the same transform is
+    /// sampled into differently, such as under each rendering intent when
+    /// the samples are converted to a device space; `None` when there is
+    /// one table.
+    pub fn built(&self, key: Option<u8>) -> Option<Option<Arc<crate::device::TintLookupTable>>> {
+        self.state()
+            .built
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, table)| table.clone())
+    }
+
+    /// The table for `key` ([`built`](Self::built)), built by `build` the
+    /// first time it is asked for.
+    ///
+    /// `None` when `build` gives none, and while `build` is running: a
+    /// transform that paints in its own space asks for its own table, and
+    /// building it would run the transform again, without end.
+    pub fn get_or_build(
+        &self,
+        key: Option<u8>,
+        build: impl FnOnce() -> Option<crate::device::TintLookupTable>,
+    ) -> Option<Arc<crate::device::TintLookupTable>> {
+        {
+            let mut state = self.state();
+            if let Some((_, table)) = state.built.iter().find(|(k, _)| *k == key) {
+                return table.clone();
+            }
+            if state.building {
+                return None;
+            }
+            state.building = true;
+        }
+        let table = build().map(Arc::new);
+        let mut state = self.state();
+        state.building = false;
+        state.built.push((key, table.clone()));
+        table
+    }
+}
+
+impl std::fmt::Debug for TintTables {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.state();
+        f.debug_struct("TintTables")
+            .field("building", &state.building)
+            .field("built", &state.built.len())
+            .finish()
     }
 }
 
@@ -505,10 +601,6 @@ pub struct GraphicsState {
     /// `setrenderingintent` converts these again under the new intent.
     pub icc_components: Option<Vec<f64>>,
 
-    /// Cached pre-sampled tint lookup table for the current Separation/DeviceN color space.
-    /// Set when setcolorspace installs a Separation/DeviceN space.
-    pub cached_tint_table: Option<Arc<crate::device::TintLookupTable>>,
-
     /// The operand `setcolorspace` was given — the array, or the name of a
     /// device space — which `currentcolorspace` hands back, as Ghostscript
     /// does. A program can compare it with `eq` to skip setting a space that
@@ -588,7 +680,6 @@ impl GraphicsState {
             bbox: None,
             tint_values: None,
             icc_components: None,
-            cached_tint_table: None,
             color_space_object: None,
             color_components: None,
             fill_opacity: 1.0,
@@ -639,7 +730,6 @@ impl GraphicsState {
             bbox,
             tint_values,
             icc_components,
-            cached_tint_table,
             color_space_object,
             color_components,
             fill_opacity,
@@ -701,7 +791,6 @@ impl GraphicsState {
         self.bbox = bbox;
         self.tint_values = tint_values;
         self.icc_components = icc_components;
-        self.cached_tint_table = cached_tint_table;
         self.color_space_object = color_space_object;
         self.color_components = color_components;
         self.fill_opacity = fill_opacity;
